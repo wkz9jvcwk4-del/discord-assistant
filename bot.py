@@ -479,23 +479,16 @@ def calendar_digest(day):
         if len(out)+len(line)>1740:
             return out+f"\n+ {len(lines)-i} more listings. [Elden](https://eldenmonitors.com/calendar) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"
         out+="\n"+line
-    return out+"\n[Elden](https://eldenmonitors.com/calendar) · [Sneaker News](https://sneakernews.com/release-dates/) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"
+    return out+"\n[Elden](https://eldenmonitors.com/calendar) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"
 
 @tasks.loop(minutes=30)
 async def calendars():
     await bot.wait_until_ready()
     try:
         now=datetime.datetime.now(PACIFIC)
-        if now.date().isoformat()=="2026-12-17" and now.hour<2:
-            ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
-            for date,body in zip(("2026-12-17","2026-12-18"),["**US release agenda • Thu, Dec 17**\nPacific time • Times omitted where unconfirmed. Check availability and resale margins before buying.\nNike Ovolo · IQ7317-001 · $190 · 7:00 AM PST · [SNKRS](https://www.nike.com/launch/t/ovolo-metallic-silver-and-black)\nAir Trainer SC Low x Homerun · IV5571-001 · $120 · 7:00 AM PST · [SNKRS](https://www.nike.com/launch/t/air-trainer-sc-low-homerun-black-and-white)\nTatum 5 · IO1746-600 · $135 · 7:00 AM PST · Elden\nNike 24.7 · IR0450-001 · $160 · 7:00 AM PST · Elden\nNike 24.7 · IR0451-001 · $160 · 7:00 AM PST · Elden\nNike Ovolo · IQ7315-001 · $190 · 7:00 AM PST · Elden\nJoe Freshgoods x New Balance 990v3 \"Chocolate Milk\" · U9909XE · $220 · Sneaker News\nJoe Freshgoods x New Balance 990v3 \"Half A Day\" · U9904WG · $220 · Sneaker News\nJoe Freshgoods x New Balance 990v3 \"Super Donut\" · U99013E · $220 · Sneaker News\nNew Balance 991 Luxe · M991LK1 · $270 · Sneaker News\nNew Balance 992 · U992GP · $200 · Sneaker News\nLil Uzi Vert & Vans Take the Authentic to the Cosmos · VN0010WY3TD · $100 · Nice Kicks\nLil Uzi Vert x Vans Old Skool 36 “White LUV/Pink Cosmos” · VN0010X23TG · $110 · Nice Kicks\n[Elden](https://eldenmonitors.com/calendar) · [Sneaker News](https://sneakernews.com/release-dates/) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)","**US release agenda • Fri, Dec 18**\nPacific time • Times omitted where unconfirmed. Check availability and resale margins before buying.\nCaitlin 1 \"Christmas\" · JA4289-300 · $160 · 7:00 AM PST · [SNKRS](https://www.nike.com/launch/t/caitlin-1-christmas-electric-green-and-metallic-silver)\nNike Air Foamposite Pro · HF0794-003 · $240 · 7:00 AM PST · [SNKRS](https://www.nike.com/launch/t/air-foamposite-pro-black)\nOne Piece STARTER DECK -Baroque Works- · ST-38 · [Bandai](https://en.onepiece-cardgame.com/products/st38.html)\nOne Piece STARTER DECK -The Desert Princess and the Pirates- · ST-37 · [Bandai](https://en.onepiece-cardgame.com/products/st37.html)\nGiannis Freak Immortality 5 \"Christmas\" · IM7588-006 · $80 · 7:00 AM PST · Elden\nGiannis Freak Immortality 5 \"Christmas\" · IM7589-006 · $70 · 7:00 AM PST · Elden\nBook 2 \"Christmas\" · IO7943-600 · $155 · 7:00 AM PST · Elden\nCaitlin 1 \"Midnight Fever\" · IQ2350-600 · $115 · 7:00 AM PST · Elden\nLeBron XXIV \"The Gifted\" · IO8205-300 · $210 · 7:00 AM PST · Elden\nA'Two \"Christmas\" · JF2355-600 · $165 · 7:00 AM PST · Elden\nKD19 \"Christmas\" · IO8107-300 · $180 · 7:00 AM PST · Elden\nGiannis Freak 8 \"Christmas\" · IQ7391-600 · $125 · 7:00 AM PST · Elden\nGiannis Immortality 5 \"Christmas\" · IM5130-006 · $85 · 7:00 AM PST · Elden\nNike G.T. Cut 4 · IO7583-900 · $210 · 7:00 AM PST · Elden\nNike Air Max 1 Low Poly · IW1290-001 · $160 · 7:00 AM PST · Elden\nSocial Status x Air Jordan 1 Retro Low OG · IU4982-600 · $155 · SN Jordan\ndotSWOOSH x Tekken x Nike Air Max 1 “King PE” · IW1296-900 · $160 · Nice Kicks\nadidas Anthony Edwards 3 “Iron Sharpens Iron” · HP3989 · $130 · Nice Kicks\nAVIREX x adidas BW Army · LB0874 · $140 · Nice Kicks\n[Elden](https://eldenmonitors.com/calendar) · [Sneaker News](https://sneakernews.com/release-dates/) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"]):
-                if not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(date,)).fetchone():
-                    posted=await ch.send(body,silent=True,suppress_embeds=True)
-                    db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(date,))
-                    print("Agenda",date,posted.jump_url,flush=True)
         if (now.hour==18 and getattr(bot,"evening_refresh",None)!=now.date()) or not getattr(bot,"calendar_checked",0) or time.time()-bot.calendar_checked>=10800:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=22)) as session:
-                await asyncio.gather(*(refresh_calendar(session,src) for src in CALENDARS))
+                await asyncio.gather(*(refresh_calendar(session,src) for src in CALENDARS if not src.startswith(("Sneaker News","SN Jordan"))))
             bot.calendar_checked=time.time()
             if now.hour==18:
                 bot.evening_refresh=now.date()

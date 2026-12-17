@@ -8,6 +8,7 @@ server = discord.Object(int(os.environ["GUILD_ID"]))
 db = sqlite3.connect(os.getenv("DB_PATH","assistant.db"), isolation_level=None)
 db.execute("CREATE TABLE IF NOT EXISTS reminders(due INTEGER, body TEXT)")
 intents = discord.Intents.default()
+intents.message_content = True
 class Assistant(discord.Client):
     async def setup_hook(self):
         await tree.sync(guild=server)
@@ -102,7 +103,102 @@ async def close(i):
 async def ping(i):
     await i.response.send_message("Online. AI is disabled.", ephemeral=True)
 
+class MessageContext:
+    def __init__(self, message):
+        self.user = message.author
+        self.guild = message.guild
+        self.channel = message.channel
+        self.created_at = message.created_at
+        self.response = self
+
+    async def send_message(self, text, ephemeral=True):
+        await self.channel.send(text)
+
+
+usage = {
+    "ping": "", "ticket": "", "close": "",
+    "announce": "message", "channel": "name",
+    "remind": "minutes message", "timeout": "@member minutes reason",
+    "role": "@member @role [remove]",
+}
+
+
+async def arguments(ctx, name, body):
+    if not usage[name]:
+        if body:
+            raise ValueError
+        return ()
+    if not body:
+        raise ValueError
+    if name in ("announce", "channel"):
+        if len(body) > (90 if name == "channel" else 2000):
+            raise ValueError
+        return (body,)
+    if name == "remind":
+        minutes, text = body.split(maxsplit=1)
+        if not 1 <= int(minutes) <= 525600 or len(text) > 1800:
+            raise ValueError
+        return int(minutes), text
+    import re
+    first, rest = body.split(maxsplit=1)
+    match = re.fullmatch(r"<@!?(\d+)>|(\d+)", first)
+    if not match:
+        raise ValueError
+    member = await ctx.guild.fetch_member(int(match[1] or match[2]))
+    if name == "timeout":
+        minutes, reason = rest.split(maxsplit=1)
+        if not 1 <= int(minutes) <= 40320 or len(reason) > 400:
+            raise ValueError
+        return member, int(minutes), reason
+    match = re.fullmatch(r"(?:<@&(\d+)>|(\d+))( remove)?", rest)
+    if not match:
+        raise ValueError
+    target = ctx.guild.get_role(int(match[1] or match[2]))
+    if target is None:
+        raise ValueError
+    return member, target, bool(match[3])
+
+
+@bot.event
+async def on_message(message):
+    if (not message.guild or message.guild.id != server.id or message.author.bot
+            or message.webhook_id or not message.content.startswith("$")):
+        return
+    parts = message.content.split(maxsplit=1)
+    name = parts[0][1:].lower()
+    ctx = MessageContext(message)
+    if name == "help":
+        return await ctx.send_message("\n".join(
+            f"`${k} {v}`" for k,v in usage.items()
+            if ctx.user.id == owner or k in ("ping","ticket")))
+    if name not in usage:
+        return
+    command_obj = tree.get_command(name, guild=server)
+    try:
+        for check in command_obj.checks:
+            if not await discord.utils.maybe_coroutine(check, ctx):
+                return await ctx.send_message("Only the configured owner can do that.")
+        args = await arguments(ctx, name, parts[1].strip() if len(parts)>1 else "")
+        await command_obj.callback(ctx, *args)
+    except ac.CommandOnCooldown as error:
+        await ctx.send_message(f"Try again in {error.retry_after:.0f} seconds.")
+    except ValueError:
+        await ctx.send_message(f"Check permissions and usage — `${name} {usage[name]}`")
+    except discord.HTTPException:
+        await ctx.send_message("Check permissions, member ID and role hierarchy.")
+
+
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
         raise SystemExit("Set DISCORD_TOKEN in Railway Variables and redeploy.")
-    bot.run(os.environ["DISCORD_TOKEN"])
+    try:
+        bot.run(os.environ["DISCORD_TOKEN"])
+    except discord.PrivilegedIntentsRequired:
+        logging.warning("Message Content Intent unavailable. Using slash commands only.")
+        intents.message_content = False
+        bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        tree = ac.CommandTree(bot)
+        for name in usage:
+            tree.add_command(globals()[name], guild=server)
+        tree.error(failed)
+        bot.run(os.environ["DISCORD_TOKEN"])

@@ -13,6 +13,7 @@ class Assistant(discord.Client):
     async def setup_hook(self):
         await tree.sync(guild=server)
         deliver.start()
+        watch.start()
 
 bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = ac.CommandTree(bot)
@@ -187,6 +188,81 @@ async def on_message(message):
     except discord.HTTPException:
         await ctx.send_message("Check permissions, member ID and role hierarchy.")
 
+
+
+import aiohttp
+import re
+import math
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote_plus
+
+FEED = "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1"
+db.execute("CREATE TABLE IF NOT EXISTS watch_sent(id TEXT PRIMARY KEY, sent INTEGER)")
+
+def leads(xml, now):
+    results = {}
+    for item in ET.fromstring(xml).findall("./channel/item"):
+        title = " ".join(item.findtext("title","").split())
+        url = item.findtext("link","").split("?")[0]
+        link = re.fullmatch(r"https://slickdeals\.net/f/(\d+)[\w%-]*", url)
+        price = re.search(r"\$([\d,]+(?:\.\d{1,2})?)", title)
+        if not link or not price or title.count("$") != 1 or price.start() < 5:
+            continue
+        if re.search(r"gift card|subscription|digital|membership|coupon|trade.in|per month|/mo|expired|cashback|cash back|alcohol|ammo|firearm|tobacco|vape|lottery|gambling|% off|w/ S&S",title,re.I):
+            continue
+        try:
+            age = now - parsedate_to_datetime(item.findtext("pubDate","")).timestamp()
+            cost = float(price[1].replace(",",""))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not 0 <= age < 21600 or not 0 < cost <= 100000:
+            continue
+        ident = link[1]
+        if db.execute("SELECT 1 FROM watch_sent WHERE id=?", (ident,)).fetchone():
+            continue
+        query = title[:price.start()].strip()[:70]
+        sold = "https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw="+quote_plus(query)
+        target = math.ceil((cost*1.08+10+20)/0.85)
+        line = (f"**{discord.utils.escape_markdown(title[:140])}**\n"
+                f"Sell for ~${target:,} to net $20 · [Deal]({url}) · [Sold comps]({sold})")
+        results[ident] = (age, line)
+    return sorted(results.items(),key=lambda pair: pair[1][0])
+
+async def send_digest():
+    now = int(time.time())
+    last = db.execute("SELECT MAX(sent) FROM watch_sent").fetchone()[0]
+    if last and now-last < 21600:
+        return
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+        async with session.get(FEED) as response:
+            response.raise_for_status()
+            items = leads(await response.read(), now)
+    print("US watch candidates",len(items),flush=True)
+    body = ("**US resale leads • Slickdeals**\nProfit unverified. Check stock and matching sold prices. "
+            "Targets assume 8% purchase tax, free inbound shipping, $10 outbound and 15% selling fees.")
+    selected = []
+    for ident, (_,line) in items:
+        if len(body)+len(line)>1950:
+            continue
+        body += "\n\n"+line
+        selected.append((ident,now))
+        if len(selected)==3:
+            break
+    if selected:
+        user = bot.get_user(owner) or await bot.fetch_user(owner)
+        await user.send(body, suppress_embeds=True)
+        db.executemany("INSERT OR REPLACE INTO watch_sent VALUES (?,?)",selected)
+        db.execute("DELETE FROM watch_sent WHERE sent<?",(now-2592000,))
+        print("US watch DM delivered",len(selected),flush=True)
+
+@tasks.loop(minutes=30)
+async def watch():
+    await bot.wait_until_ready()
+    try:
+        await send_digest()
+    except Exception as exc:
+        print("US watch error",type(exc).__name__,getattr(exc,"status",None),flush=True)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):

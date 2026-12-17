@@ -30,7 +30,7 @@ async def deliver():
     for rid, body in db.execute("SELECT rowid,body FROM reminders WHERE due<=?", (time.time(),)).fetchall():
         try:
             user = bot.get_user(owner) or await bot.fetch_user(owner)
-            await user.send("Reminder — "+body)
+            await user.send(embed=panel("⏰   Your reminder",discord.utils.escape_markdown(body),BLUE))
         except discord.HTTPException:
             db.execute("UPDATE reminders SET due=? WHERE rowid=?", (time.time()+300,rid))
         else:
@@ -324,7 +324,7 @@ def leads(xml, now):
         sold = "https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw="+quote_plus(query)
         target = math.ceil((cost*1.08+10+20)/0.85)
         line = (f"**{kind} • {discord.utils.escape_markdown(title[:140])}**\n"
-                f"Sell for ~${target:,} to net $20 · [Deal]({url}) · [Sold comps]({sold})")
+                f"Target sale **${target:,}** for $20 net\n[Deal]({url}) · [eBay sold]({sold})")
         results[ident] = (age, line, item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded",""))
     return sorted(results.items(),key=lambda pair: pair[1][0])
 
@@ -354,7 +354,7 @@ async def send_digest():
     records_by_id={k:v[1] for k,v in items}
     body, selected = header, []
     async def publish():
-        msg = await ch.send(body, suppress_embeds=True, silent=True, allowed_mentions=discord.AllowedMentions.none(),view=Hub())
+        msg = await broadcast(ch,"🏷️   US deals   ·   Slickdeals",body[len(header):].strip() if ch.permissions_for(ch.guild.me).embed_links else body,TEAL,"Verify price and stock   •   "+ASSUMPTIONS)
         db.executemany("INSERT OR REPLACE INTO recent_deals VALUES (?,?,?)",[(k,t,records_by_id[k]) for k,t in selected])
         db.executemany("INSERT OR REPLACE INTO channel_sent VALUES (?,?)",selected)
         print("Delivery confirmed",len(selected),msg.jump_url,flush=True)
@@ -533,6 +533,12 @@ def extract_assets(src,page):
             image=p.get("imageSrc") or ((p.get("images") or [{}])[0].get("url"))
             save_detail(sku,image=image if image and image.startswith("https://static.nike.com/") else None,
                         stockx=link if re.fullmatch(r"https://stockx.com/[\w-]+",link) else None)
+    if src=="Bandai":
+        for block in re.findall(r'class="linkListColItem">(.*?)</a>',page,re.S):
+            sku=re.search(r"\[([A-Z]+-\d+)\]",clean_html(block))
+            img=re.search(r'data-src="(/onepiececg/[^"]+)"',block)
+            if sku and img:
+                save_detail(sku[1],image="https://en.onepiece-cardgame.com"+unescape(img[1]))
     if src=="Nice Kicks":
         for raw in re.findall(r'data-nk-buy="([^"]+)"',page):
             try:
@@ -637,39 +643,72 @@ def evaluate_drop(item):
                 rating="COP"
     return rating,rank,price,q,metrics
 
+TEAL=0x19B8A6
+VIOLET=0x9381FA
+BLUE=0x508AF6
+GOLD=0xF4B449
+CORAL=0xF26C74
+ASSUMPTIONS="8% tax  •  15% fees  •  $10 shipping  •  Free inbound"
+SYMBOLS={"Today":"☀️","Tomorrow":"📅","My picks":"⭐","Deals":"🏷️","Shoes":"👟","TCG":"🃏"}
+
+def panel(title,body,colour=TEAL,footer=None):
+    card=discord.Embed(title=title,description=body,colour=colour)
+    if footer:
+        card.set_footer(text=footer)
+    return card
+
+def short_name(label):
+    return label.replace("One Piece STARTER DECK -","One Piece · ").replace("One Piece BOOSTER PACK -","One Piece · ").rstrip("- ")
+
 def build_card(item,day):
-    rating,rank,price,q,metrics=evaluate_drop(item)
+    rating,rank,price,q,_=evaluate_drop(item)
     sku=item["sku"]
     info=details(sku)
-    color,icon,risk={"MONITOR":(0xEAB54A,"🟡","Unconfirmed"),"PASS":(0xE06569,"🔴","High"),
-                     "COP":(0x2AB88E,"🟢","Bid may change")}[rating]
-    title=f"{item['label']} • {sku}"
-    when=item["hour"] or "Time TBD"
+    color,icon={"MONITOR":(GOLD,"🟡"),"PASS":(CORAL,"🔴"),"COP":(TEAL,"🟢")}[rating]
+    name=short_name(item["label"])
+    when=item["hour"] or "Time pending"
     if item["ts"]:
         when+=f"  ·  <t:{item['ts']}:R>"
     query=quote_plus("One Piece "+sku if item["cards"] else sku)
     shop=f"[{item['shop']}]({item['buy']})"
     if item["cards"]:
-        shop+=f" · [Walmart search](https://www.walmart.com/search?q={query})"
+        shop+=f"  ·  [Walmart search](https://www.walmart.com/search?q={query})"
         market=f"[TCGplayer]({q['link'] if q else item['market']})"
     else:
-        shop+=f" · [Foot Locker search](https://www.footlocker.com/en/search?query={query})"
-        market=f"[StockX]({info.get('stockx') or item['market']}) · [GOAT](https://www.goat.com/search?query={query})"
-    market+=f" · [eBay sold](https://www.ebay.com/sch/i.html?_nkw={query}&LH_Sold=1&LH_Complete=1)"
-    retail=f"USD {price:g}" if price else "TBD"
-    body=f"• Release — {when}\n• Purchase — {retail} · {shop}\n• Market — {market}\n"
-    if q:
-        size=f" · Size {q['size']}" if q.get("size") else ""
-        body+=f"\n{q['kind']}{size} · USD {q['amount']:g} · <t:{q['stamp']}:R>\n"
+        shop+=f"  ·  [Foot Locker search](https://www.footlocker.com/en/search?query={query})"
+        market=f"[StockX]({info.get('stockx') or item['market']})  ·  [GOAT](https://www.goat.com/search?query={query})"
+    market+=f"  ·  [eBay sold](https://www.ebay.com/sch/i.html?_nkw={query}&LH_Sold=1&LH_Complete=1)"
+    retail=f"${price:,.2f}".removesuffix(".00") if price else "Price TBD"
+    body=(f"• **Release**   {when}\n"
+          f"• **Buy**   {shop}\n"
+          f"• **Market**   {market}")
+    if q and price:
+        size=f"  ·  Size {q['size']}" if q.get("size") else ""
+        sign="−" if rank<0 else "+"
+        body+=f"\n\n{q['kind']}{size}  ·  **${q['amount']:,.2f}**  ·  <t:{q['stamp']}:R>"
+        body+=f"\n**{sign}${abs(rank):,.2f}** est. net   ·   {rank/(price*1.08):+.1%} ROI"
+    elif price:
+        target=math.ceil((price*1.08+30)/.85)
+        body+=f"\n\n**${target:,}** sale needed for $20 net  ·  Market unverified"
     else:
-        body+="\nNo recent price verified\n"
-    body+=f"**{metrics}**\nRisk: {risk} · Stock unverified"
-    card=discord.Embed(title=title,description=body,colour=color)
-    card.set_author(name=f"{icon} {rating}   /   {day:%a, %b %d}   /   US")
-    if (info.get("image") or "").startswith(("https://static.nike.com/","https://www.nicekicks.com/","https://tcgplayer-cdn.tcgplayer.com/")):
-        card.set_thumbnail(url=info["image"])
-    card.set_footer(text="8% tax · 15% fees · $10 shipping · free inbound · verify payout")
+        body+="\n\nRetail and resale prices pending"
+    card=panel(name,body,color,f"{sku}   •   Stock unverified")
+    card.set_author(name=f"{icon}  {rating}   ·   {retail}   ·   {day:%b %d}")
+    image=info.get("image") or ""
+    if image.startswith(("https://static.nike.com/","https://www.nicekicks.com/","https://tcgplayer-cdn.tcgplayer.com/","https://en.onepiece-cardgame.com/")):
+        card.set_thumbnail(url=image)
     return card
+
+def agenda_heading(day,count):
+    return f"## {day:%A, %B} {day.day}  ·  US drops\n-# {count} {'release' if count==1 else 'releases'} in this post  ·  Pacific time\n-# {ASSUMPTIONS}"
+
+def plain_card(card):
+    return f"**{card.title}**  ·  {card.author.name}\n{card.description}\n-# {card.footer.text}"
+
+async def broadcast(ch,title,body,color,footer):
+    if ch.permissions_for(ch.guild.me).embed_links:
+        return await ch.send(embed=panel(title,body,color,footer),silent=True,view=Hub())
+    return await ch.send(body,silent=True,suppress_embeds=True,view=Hub())
 
 def state(k):
     return db.execute("SELECT v FROM briefing_state WHERE k=?",(k,)).fetchone()
@@ -703,17 +742,17 @@ async def post_agenda(ch,day,entries):
         key=f"cards-{day}-False-{i}"
         if state(key):
             continue
-        heading=day.strftime("%A, %b %d")+" • US releases"
+        heading=agenda_heading(day,len(group))
         if i==0 and top:
-            heading+=f" • {len(top)} positive estimates"
+            heading+=f"\n**{len(top)} picks with qualifying bids**"
         if ch.permissions_for(ch.guild.me).embed_links:
-            msg=await ch.send("## "+heading,embeds=group,silent=True,view=Hub())
+            msg=await ch.send(heading,embeds=group,silent=True,view=Hub())
         else:
             msg=None
             for idx,card in enumerate(group):
                 if state(key+str(idx)):
                     continue
-                msg=await ch.send(f"**{card.title}** • {card.author.name}\n{card.description}\n{card.footer.text}",silent=True,suppress_embeds=True)
+                msg=await ch.send(plain_card(card),silent=True,suppress_embeds=True,view=Hub())
                 mark(key+str(idx),msg.id)
         if msg:
             mark(key,msg.id)
@@ -741,14 +780,14 @@ async def release_reminders():
                     due.setdefault(ts,[]).append(item)
         for ts,batch in due.items():
             ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
-            body=f"**Drops <t:{ts}:R> • <t:{ts}:t>**"
+            body=f"**<t:{ts}:t>**   ·   <t:{ts}:R>\n"
             for idx,item in enumerate(batch):
                 line=f"\n• [{item['label']}]({item['buy']}) · {item['sku']}"
                 if len(body)+len(line)>1900:
                     body+=f"\n+ {len(batch)-idx} more in the agenda"
                     break
                 body+=line
-            msg=await ch.send(body,silent=True,suppress_embeds=True,view=Hub())
+            msg=await broadcast(ch,"⏱️   Release reminder",body,BLUE,"Times adjust to your device   •   Check availability")
             mark(f"alert-{ts}",msg.id)
     except Exception as exc:
         print("Reminder issue",type(exc).__name__,flush=True)
@@ -817,10 +856,10 @@ class Profit(discord.ui.Modal,title="Check your margin"):
     async def on_submit(self,i):
         try:
             net,roi,floor=numbers(*(field.value for field in self.children))
-            result=f"**Estimated net   {net:+,.2f} USD**\nROI on taxed cost   {roi:+.1f}%\nBreak-even sale   ${floor:,.2f}\nBased on your inputs. Check the actual payout before buying."
+            result=f"**{net:+,.2f} USD**  ·  Estimated net\n\n**ROI**   {roi:+.1f}% on taxed cost\n**Break-even sale**   ${floor:,.2f}\n\nCheck your marketplace payout before buying."
         except (InvalidOperation,ValueError,OverflowError):
             result="Enter a positive buy price, fees under 100%, and nonnegative numbers. Use a decimal point and omit commas."
-        await i.response.send_message(result,ephemeral=True)
+        await i.response.send_message(embed=panel("Profit calculator",result,(TEAL if net>=0 else CORAL) if result.startswith("**") else GOLD),ephemeral=True)
 
 class PrivateView(discord.ui.View):
     async def interaction_check(self,i):
@@ -844,7 +883,7 @@ class Pick(PrivateView):
     def refresh(self):
         flag=saved(self.key[0]).get(self.key[1:])
         self.save.label="Remove" if flag is not None else "Save"
-        self.notify.label="Cancel DM" if flag else "DM me 15 min before"
+        self.notify.label="Cancel DM" if flag else "Remind me"
         self.notify.disabled=not flag and (not self.item["ts"] or self.item["ts"]<=time.time()+900)
 
     @discord.ui.button(label="Save",style=discord.ButtonStyle.primary)
@@ -860,7 +899,7 @@ class Pick(PrivateView):
         self.refresh()
         await i.response.edit_message(content=note,view=self)
 
-    @discord.ui.button(label="DM me 15 min before",style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Remind me",style=discord.ButtonStyle.success)
     async def notify(self,i,button):
         if i.user.id!=self.key[0]:
             return
@@ -916,8 +955,22 @@ class Browse(PrivateView):
                 desc=f"{d:%a %b %d} · {item['hour'] or 'Time TBD'} · {item['sku']}"
                 if status is not None:
                     desc+=" · DM on" if status else " · Saved"
-            self.choose.add_option(label=title[:100],description=desc[:100],value=str(j))
+            self.choose.add_option(label=short_name(title)[:100],emoji=("🃏" if item["cards"] else "👟") if d else "🏷️",description=desc[:100],value=str(j))
 
+    def summary(self):
+        title=f"{SYMBOLS[self.mode]}   {self.mode}   ·   {self.count}"
+        text=self.caption().split("\n",1)[1]
+        if self.rows:
+            lines=[]
+            for d,item in self.rows[:4]:
+                if d:
+                    title_line=short_name(item["label"])
+                    lines.append(f"**{title_line}**\n{d:%b %d}  ·  {item['hour'] or 'Time pending'}  ·  {item['sku']}")
+                else:
+                    lines.append(item.split("\n")[0])
+            text="\n\n".join(lines)+"\n\n"+("+"+str(len(self.rows)-4)+" more  ·  " if len(self.rows)>4 else "")+"Select a product below."
+        return panel(title,text,VIOLET if self.mode=="My picks" else BLUE,
+                     f"Pacific time  •  Page {self.page+1} of {max(1,(self.count+24)//25)}  •  Only you")
     def caption(self):
         title=f"**{self.mode}** · {self.count} results · Pacific time"
         if self.count:
@@ -925,7 +978,7 @@ class Browse(PrivateView):
         return title+"\n"+{"My picks":"Select a release and tap Save to keep it here until its date passes.",
             "Deals":"No new shoe, TCG or NeeDoh deals posted in the past 24 hours."}.get(self.mode,"No confirmed listings here yet. Try another filter.")
 
-    @discord.ui.select(placeholder="Filter releases",options=[discord.SelectOption(label=k,value=k,description=v) for k,v in [
+    @discord.ui.select(placeholder="Filter releases",options=[discord.SelectOption(label=k,value=k,description=v,emoji=SYMBOLS[k]) for k,v in [
         ("Today","Today’s calendar"),("Tomorrow","Next day’s releases"),("Shoes","Seven days of footwear"),
         ("TCG","Seven days of card releases"),("Deals","Recent shoes, cards and NeeDoh"),("My picks","Saved releases and reminders")]],row=0)
     async def filter(self,i,menu):
@@ -935,9 +988,9 @@ class Browse(PrivateView):
     async def choose(self,i,menu):
         day,item=self.rows[int(menu.values[0])]
         if day is None:
-            return await i.response.send_message(item,ephemeral=True,suppress_embeds=True)
+            return await i.response.send_message(embed=panel("Deal watch",item,TEAL,ASSUMPTIONS),ephemeral=True)
         view=Pick(i.user.id,day,item)
-        note="Only you can see this. Saved picks expire after release day."
+        note="Remind me sends a DM 15 minutes before release. Saved picks expire after release day."
         if view.notify.disabled:
             note+=" Reminders need a confirmed time over 15 minutes away."
         await i.response.send_message(note,embed=build_card(item,day),view=view,ephemeral=True)
@@ -950,45 +1003,49 @@ class Browse(PrivateView):
     async def more(self,i,button):
         await change_page(i,self.mode,self.page+1)
 
-    @discord.ui.button(label="Calculate profit",row=2,style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Profit",row=2,style=discord.ButtonStyle.primary)
     async def calc(self,i,button):
         await i.response.send_modal(Profit())
 
 async def change_page(i,mode,page):
     view=Browse(i.user.id,mode,page)
-    await i.response.edit_message(content=view.caption(),view=view)
+    await i.response.edit_message(embed=view.summary(),view=view)
 
 async def show_browser(i,mode):
     view=Browse(i.user.id,mode)
-    await i.response.send_message(view.caption(),view=view,ephemeral=True)
+    await i.response.send_message(embed=view.summary(),view=view,ephemeral=True)
 
 class Hub(PrivateView):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Today",custom_id="resale:today",style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Today",emoji="☀️",custom_id="resale:today",style=discord.ButtonStyle.primary)
     async def today(self,i,button):
         await show_browser(i,"Today")
 
-    @discord.ui.button(label="Tomorrow",custom_id="resale:tomorrow",style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Tomorrow",emoji="📅",custom_id="resale:tomorrow",style=discord.ButtonStyle.primary)
     async def tomorrow(self,i,button):
         await show_browser(i,"Tomorrow")
 
-    @discord.ui.button(label="My picks",custom_id="resale:saved")
+    @discord.ui.button(label="My picks",emoji="⭐",custom_id="resale:saved")
     async def picks(self,i,button):
         await show_browser(i,"My picks")
 
-    @discord.ui.button(label="Recent deals",custom_id="resale:deals",row=1)
+    @discord.ui.button(label="Deals",emoji="🏷️",custom_id="resale:deals",row=1)
     async def deals(self,i,button):
         await show_browser(i,"Deals")
 
-    @discord.ui.button(label="Profit calculator",custom_id="resale:calc",row=1)
+    @discord.ui.button(label="Profit",emoji="🧮",custom_id="resale:calc",row=1)
     async def calc(self,i,button):
         await i.response.send_modal(Profit())
 
-    @discord.ui.button(label="How it works",custom_id="resale:help",row=1)
+    @discord.ui.button(label="Guide",emoji="❔",custom_id="resale:help",row=1)
     async def guide(self,i,button):
-        await i.response.send_message("**Find your next drop**\nTap Today or Tomorrow, filter by category, then select a product. Deals includes NeeDoh.\n\n**Save** keeps a release through its Pacific release day. DM reminders are optional. Cancel under My picks.\n\n**COP** means a recent size bid clears an estimated $20. **MONITOR** means uncertain. **PASS** means estimated net is zero or less. Check actual payouts and stock.\n\nUse /drops to reopen this menu or /ticket for support.",ephemeral=True)
+        card=panel("How to use the release calendar","Choose **Today** or **Tomorrow**, then select a product. Use **Deals** for shoes, cards and NeeDoh.",BLUE,"Open /drops anytime  •  /ticket for support")
+        card.add_field(name="Your watchlist",value="Tap **Save** to keep an item through release day. **Remind me** adds a private 15-minute alert. Manage both in **My picks**.",inline=False)
+        card.add_field(name="Reading the colors",value="🟢 **COP**   Recent bid clears $20 estimated net\n🟡 **MONITOR**   Thin margin or limited data\n🔴 **PASS**   Estimated net is zero or less",inline=False)
+        card.add_field(name="Before you buy",value=ASSUMPTIONS+"\nVerify stock, size and payout. Use **Profit** for your own costs.",inline=False)
+        await i.response.send_message(embed=card,ephemeral=True)
 
 @command("Browse drops, save releases, set DM reminders and check margins privately",public=True)
 async def drops(i):
@@ -1026,7 +1083,7 @@ async def member_alerts():
                         lines.append(f"• {item['label']} · {item['sku']} · <t:{item['ts']}:R>")
                 if lines:
                     body="**Your saved drops**\n"+"\n".join(lines)
-                    await member.send(body[:1800]+f"\n[Open the deals channel]({ch.jump_url})")
+                    await member.send(embed=panel("⭐   Saved releases",body.split("\n",1)[1][:1800]+f"\n\n[Open deals →]({ch.jump_url})",VIOLET))
             except (discord.Forbidden,discord.NotFound):
                 db.executemany("UPDATE picks SET notify=0 WHERE uid=? AND day=? AND sku=?",[(uid,d,it["sku"]) for d,it in rows])
     except Exception as exc:
@@ -1036,23 +1093,39 @@ async def member_alerts():
 async def install_controls():
     await bot.wait_until_ready()
     ch=deal_channel()
-    if not ch:
+    if not ch or not ch.permissions_for(ch.guild.me).embed_links:
         return
-    for key in db.execute("SELECT v FROM briefing_state WHERE k LIKE 'cards-' || ? || '-%' LIMIT 12",((day_now()+datetime.timedelta(days=1)).isoformat(),)).fetchall():
-        ident=int(key[0])
-        if state(f"hub-{ident}"):
-            continue
-        try:
-            msg=await ch.fetch_message(ident)
-            if msg.author.id==bot.user.id and not msg.components:
-                updated=await msg.edit(view=Hub())
-                if not updated.components:
+    for day in (day_now(),day_now()+datetime.timedelta(days=1)):
+        lookup={item["sku"]:item for item in calendar_digest(day)}
+        keys=db.execute("SELECT v FROM briefing_state WHERE k LIKE 'cards-' || ? || '-%' LIMIT 12",(day.isoformat(),)).fetchall()
+        for key, in keys:
+            ident=int(key)
+            flag=f"layout3-{ident}"
+            if state(flag):
+                continue
+            try:
+                msg=await ch.fetch_message(ident)
+                if msg.author.id!=bot.user.id or not msg.embeds:
                     continue
-                mark(f"hub-{ident}",1)
-                print("Member controls installed",msg.jump_url,flush=True)
-        except discord.HTTPException as exc:
-            print("Member controls unavailable",exc.status,flush=True)
-
+                cards=[]
+                for old in msg.embeds:
+                    sku=(old.title or "").split(" • ")[-1]
+                    if sku not in lookup:
+                        cards.append(old)
+                        continue
+                    fresh=build_card(lookup[sku],day)
+                    if old.thumbnail.url and not fresh.thumbnail.url:
+                        fresh.set_thumbnail(url=old.thumbnail.url)
+                    cards.append(fresh)
+                if sum(map(len,cards))>5950:
+                    continue
+                updated=await msg.edit(content=agenda_heading(day,len(cards)),embeds=cards,view=Hub(),
+                                       allowed_mentions=discord.AllowedMentions.none())
+                if updated.components and len(updated.embeds)==len(cards):
+                    mark(flag,1)
+                    print("Member layout",len(cards),sum(bool(c.thumbnail.url) for c in updated.embeds),msg.jump_url,flush=True)
+            except discord.HTTPException as exc:
+                print("Member layout issue",exc.status,flush=True)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):

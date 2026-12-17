@@ -1102,6 +1102,11 @@ async def install_controls():
     ch=deal_channel()
     if not ch or not ch.permissions_for(ch.guild.me).embed_links:
         return
+    visible=[c for c in ch.guild.text_channels if c.permissions_for(ch.guild.me).view_channel]
+    match=[c for c in visible if re.search(r"monitor|restock|snkrs|nike|pokemon|tcg|needoh|shopify|footsite|adidas|sneaker|new.balance|target|walmart|best.buy|amazon|kith|footlocker",c.name+" "+(c.category.name if c.category else ""),re.I)]
+    print("Channel scan",len(visible),len(match),flush=True)
+    for start in range(0,min(len(match),100),15):
+        print("Channel scan names",[(c.name, c.category.name if c.category else "") for c in match[start:start+15]],flush=True)
     for _ in range(45):
         if getattr(bot,"calendar_checked",0):
             break

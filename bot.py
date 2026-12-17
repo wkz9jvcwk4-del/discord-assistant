@@ -532,7 +532,7 @@ def extract_assets(src,page):
                 continue
 
 def stock_snapshot(page,sku,link):
-    product=None
+    product=book=None
     for match in re.finditer(r'"product":\{',page):
         start=match.end()-1
         if '"urlKey"' not in page[start:start+300]:
@@ -546,7 +546,7 @@ def stock_snapshot(page,sku,link):
             book=obj
             clock=re.findall(r'"dehydratedAt":(\d+)',page[:start])
             stamp=int(clock[-1])//1000 if clock else 0
-    if not product or 'book' not in locals() or product["id"]!=book["id"] or not stamp:
+    if not product or not book or product["id"]!=book["id"] or not stamp:
         return
     sizes={v["id"]:v.get("traits",{}).get("size") for v in product["variants"]}
     bids=[]
@@ -608,7 +608,7 @@ def evaluate_drop(item):
     data=details(item["sku"])
     price=item["price"] or data.get("price")
     q=data.get("quote")
-    if q and not 0<=time.time()-q["stamp"]<86400:
+    if q and not 0<=time.time()-q["stamp"]<21600:
         q=None
     rank=0
     rating="MONITOR"
@@ -620,9 +620,7 @@ def evaluate_drop(item):
             net=q["amount"]*.85-cost-10
             rank=net
             metrics=f"Est. net {net:+.2f} USD  ·  ROI {net/cost:+.1%}"
-            if time.time()-q["stamp"]>21600 and q.get("size"):
-                rating="MONITOR"
-            elif net<=0:
+            if net<=0:
                 rating="PASS"
             elif net>=20 and time.time()-q["stamp"]<3600 and q.get("size"):
                 rating="COP"
@@ -668,23 +666,22 @@ def state(k):
 def mark(k,v):
     db.execute("INSERT OR REPLACE INTO briefing_state VALUES (?,?)",(k,str(v)))
 
-async def post_agenda(ch,day,entries,preview=False):
-    if preview and state(f"cards-{day}-True-0"):
-        return
+async def post_agenda(ch,day,entries):
     await enrich(entries)
+    old=state("own-pin")
+    if old:
+        try:
+            await ch.get_partial_message(int(old[0])).unpin()
+            db.execute("DELETE FROM briefing_state WHERE k='own-pin'")
+        except discord.HTTPException:
+            print("Agenda previous pin unavailable",flush=True)
     order={"COP":0,"MONITOR":1,"PASS":2}
     def score(item):
         rating,rank,_,q,_=evaluate_drop(item)
         return order[rating],not bool(q),-rank
     ranked=sorted(entries,key=score)
-    top=[i for i in ranked if evaluate_drop(i)[3] and evaluate_drop(i)[1]>0][:3]
-    if preview:
-        chosen=top[:1]+[i for i in ranked if i["cards"] and evaluate_drop(i)[3]][:1]
-        chosen+=[i for i in ranked if i not in chosen and evaluate_drop(i)[3]][:3-len(chosen)]
-        chosen+=[i for i in ranked if i not in chosen][:3-len(chosen)]
-        ranked=chosen
-    else:
-        ranked=top+[i for i in entries if i not in top]
+    top=[i for i in ranked if evaluate_drop(i)[0]=="COP"][:3]
+    ranked=top+[i for i in entries if i not in top]
     groups=[]
     for i,item in enumerate(ranked):
         card=build_card(item,day)
@@ -692,14 +689,12 @@ async def post_agenda(ch,day,entries,preview=False):
             groups.append([])
         groups[-1].append(card)
     for i,group in enumerate(groups):
-        key=f"cards-{day}-{preview}-{i}"
+        key=f"cards-{day}-False-{i}"
         if state(key):
             continue
-        heading="Preview • "+day.strftime("%A, %b %d") if preview else day.strftime("%A, %b %d")+" • US releases"
-        if not preview and i==0 and top:
+        heading=day.strftime("%A, %b %d")+" • US releases"
+        if i==0 and top:
             heading+=f" • {len(top)} positive estimates"
-        if preview:
-            group=[card for batch in groups for card in batch]
         if ch.permissions_for(ch.guild.me).embed_links:
             msg=await ch.send("## "+heading,embeds=group,silent=True)
         else:
@@ -712,8 +707,6 @@ async def post_agenda(ch,day,entries,preview=False):
         if msg:
             mark(key,msg.id)
             print("Agenda delivered",msg.jump_url,"cards",len(msg.embeds),flush=True)
-        if preview:
-            break
         if msg and i==0 and top and ch.permissions_for(ch.guild.me).embed_links:
             try:
                 await msg.pin(reason="Daily resale watch")
@@ -763,11 +756,6 @@ async def calendars():
         day=now.date()+datetime.timedelta(days=1)
         body=calendar_digest(day)
         print("Calendar tomorrow",len(body),flush=True)
-        if body and day.isoformat()=="2026-12-18" and now.hour<2 and not state(f"cards-{day}-True-0"):
-            for sku,quote_data in {"JA4289-300":{"amount":245,"size":"14W","stamp":1797453260,"kind":"StockX bid","link":"https://stockx.com/nike-caitlin-1-christmas-womens"},"IO8205-300":{"amount":150,"size":"12","stamp":1797475775,"kind":"StockX bid","link":"https://stockx.com/nike-lebron-24-christmas"},"HF0794-003":{"amount":201,"size":"10","stamp":1797440131,"kind":"StockX bid","link":"https://stockx.com/nike-air-foamposite-pro-dr-doom-2026"}}.items():
-                save_detail(sku,quote=quote_data)
-            save_detail("ST-38",price=16.99,image="https://tcgplayer-cdn.tcgplayer.com/product/735364_200w.jpg",quote=dict(amount=23.32,stamp=1797494100,kind="TCGplayer market via TCGCSV",link="https://www.tcgplayer.com/product/735364"))
-            await post_agenda(bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"])),day,body,True)
         if now.hour>=18 and body and not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(day.isoformat(),)).fetchone():
             ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
             await post_agenda(ch,day,body)

@@ -531,7 +531,12 @@ def extract_assets(src,page):
             raw=p.get("stockxLink") or ""
             link=dict(parse_qsl(urlsplit(raw).query)).get("url",raw)
             image=p.get("imageSrc") or ((p.get("images") or [{}])[0].get("url"))
-            save_detail(sku,image=image if image and image.startswith("https://static.nike.com/") else None,
+            if image and image.startswith("https://static.nike.com.cn/a/images/"):
+                image=image.replace("https://static.nike.com.cn/","https://static.nike.com/",1)
+            segment=None
+            if src=="Elden":
+                segment=next((label for term,label in [("big-kids","Big kids"),("little-kids","Little kids"),("toddler","Toddler"),("baby","Baby")] if term in (p.get("slug") or "")),None)
+            save_detail(sku,segment=segment,image=image if image and image.startswith("https://static.nike.com/") else None,
                         stockx=link if re.fullmatch(r"https://stockx.com/[\w-]+",link) else None)
     if src=="Bandai":
         for block in re.findall(r'class="linkListColItem">(.*?)</a>',page,re.S):
@@ -666,6 +671,8 @@ def build_card(item,day):
     info=details(sku)
     color,icon={"MONITOR":(GOLD,"🟡"),"PASS":(CORAL,"🔴"),"COP":(TEAL,"🟢")}[rating]
     name=short_name(item["label"])
+    if info.get("segment") and info["segment"].lower() not in name.lower():
+        name+=" · "+info["segment"]
     when=item["hour"] or "Time pending"
     if item["ts"]:
         when+=f"  ·  <t:{item['ts']}:R>"
@@ -1095,12 +1102,16 @@ async def install_controls():
     ch=deal_channel()
     if not ch or not ch.permissions_for(ch.guild.me).embed_links:
         return
+    for _ in range(45):
+        if getattr(bot,"calendar_checked",0):
+            break
+        await asyncio.sleep(1)
     for day in (day_now(),day_now()+datetime.timedelta(days=1)):
         lookup={item["sku"]:item for item in calendar_digest(day)}
         keys=db.execute("SELECT v FROM briefing_state WHERE k LIKE 'cards-' || ? || '-%' LIMIT 12",(day.isoformat(),)).fetchall()
         for key, in keys:
             ident=int(key)
-            flag=f"layout3-{ident}"
+            flag=f"layout4-{ident}"
             if state(flag):
                 continue
             try:
@@ -1110,6 +1121,8 @@ async def install_controls():
                 cards=[]
                 for old in msg.embeds:
                     sku=(old.title or "").split(" • ")[-1]
+                    if sku not in lookup and old.footer.text:
+                        sku=old.footer.text.split("   •")[0].strip()
                     if sku not in lookup:
                         cards.append(old)
                         continue

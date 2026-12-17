@@ -16,6 +16,10 @@ class Assistant(discord.Client):
         watch.start()
         calendars.start()
         release_reminders.start()
+        self.add_view(Hub())
+        member_alerts.start()
+        install_controls.start()
+        print("Member tools ready",flush=True)
 
 bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = ac.CommandTree(bot)
@@ -170,10 +174,15 @@ async def on_message(message):
     parts = message.content.split(maxsplit=1)
     name = parts[0][1:].lower()
     ctx = MessageContext(message)
+    if name=="drops":
+        if message.channel.id==int(os.environ["DEAL_CHANNEL_ID"]) and time.monotonic()-getattr(bot,"last_menu",-100)>30:
+            bot.last_menu=time.monotonic()
+            return await message.channel.send("Browse releases privately with the buttons below.",view=Hub(),delete_after=90)
+        return
     if name == "help":
         return await ctx.send_message("\n".join(
             f"`${k} {v}`" for k,v in usage.items()
-            if ctx.user.id == owner or k in ("ping","ticket")))
+            if ctx.user.id == owner or k in ("ping","ticket"))+"\n/drops · Private release menu")
     if name not in usage:
         return
     command_obj = tree.get_command(name, guild=server)
@@ -342,9 +351,11 @@ async def send_digest():
     print("US watch candidates",len(items),flush=True)
     header = ("**US resale leads • Slickdeals**\nProfit unverified. Check stock and recent sold prices. "
               "Targets assume 8% purchase tax, free inbound shipping, $10 outbound and 15% selling fees.")
+    records_by_id={k:v[1] for k,v in items}
     body, selected = header, []
     async def publish():
-        msg = await ch.send(body, suppress_embeds=True, silent=True, allowed_mentions=discord.AllowedMentions.none())
+        msg = await ch.send(body, suppress_embeds=True, silent=True, allowed_mentions=discord.AllowedMentions.none(),view=Hub())
+        db.executemany("INSERT OR REPLACE INTO recent_deals VALUES (?,?,?)",[(k,t,records_by_id[k]) for k,t in selected])
         db.executemany("INSERT OR REPLACE INTO channel_sent VALUES (?,?)",selected)
         print("Delivery confirmed",len(selected),msg.jump_url,flush=True)
     for ident, (_,line) in items:
@@ -667,8 +678,7 @@ def mark(k,v):
     db.execute("INSERT OR REPLACE INTO briefing_state VALUES (?,?)",(k,str(v)))
 
 async def post_agenda(ch,day,entries):
-    if day.isoformat()!="2026-12-18":
-        await enrich(entries)
+    await enrich(entries)
     old=state("own-pin")
     if old:
         try:
@@ -697,7 +707,7 @@ async def post_agenda(ch,day,entries):
         if i==0 and top:
             heading+=f" • {len(top)} positive estimates"
         if ch.permissions_for(ch.guild.me).embed_links:
-            msg=await ch.send("## "+heading,embeds=group,silent=True)
+            msg=await ch.send("## "+heading,embeds=group,silent=True,view=Hub())
         else:
             msg=None
             for idx,card in enumerate(group):
@@ -738,7 +748,7 @@ async def release_reminders():
                     body+=f"\n+ {len(batch)-idx} more in the agenda"
                     break
                 body+=line
-            msg=await ch.send(body,silent=True,suppress_embeds=True)
+            msg=await ch.send(body,silent=True,suppress_embeds=True,view=Hub())
             mark(f"alert-{ts}",msg.id)
     except Exception as exc:
         print("Reminder issue",type(exc).__name__,flush=True)
@@ -757,26 +767,292 @@ async def calendars():
         day=now.date()+datetime.timedelta(days=1)
         body=calendar_digest(day)
         print("Calendar tomorrow",len(body),flush=True)
-        if day.isoformat()=="2026-12-18" and now.hour<2 and body and not state("complete-preview-18"):
-            ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
-            prior=state(f"cards-{day}-True-0")
-            if prior:
-                try:
-                    preview_msg=await ch.fetch_message(int(prior[0]))
-                    seen={e.title.split(" • ")[-1] for e in preview_msg.embeds}
-                except discord.Forbidden:
-                    seen={"JA4289-300","ST-38","HF0794-003"}
-                remaining=[item for item in body if item["sku"] not in seen]
-                print("Agenda remaining",len(remaining),sorted(seen),flush=True)
-                if len(seen)==3 and len(remaining)==len(body)-3:
-                    await post_agenda(ch,day,remaining)
-                    mark("complete-preview-18",1)
         if now.hour>=18 and body and not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(day.isoformat(),)).fetchone():
             ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
             await post_agenda(ch,day,body)
             db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(day.isoformat(),))
     except Exception as exc:
         print("Calendar error",type(exc).__name__,flush=True)
+
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
+
+db.execute("CREATE TABLE IF NOT EXISTS picks(uid INTEGER, day TEXT, sku TEXT, notify INTEGER DEFAULT 0, PRIMARY KEY(uid,day,sku))")
+db.execute("CREATE TABLE IF NOT EXISTS recent_deals(id TEXT PRIMARY KEY, posted INTEGER, body TEXT)")
+
+def deal_channel():
+    guild=bot.get_guild(server.id)
+    return guild.get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"])) if guild else None
+
+def member_access(i):
+    ch=deal_channel()
+    return bool(i.guild_id==server.id and ch and ch.permissions_for(i.user).view_channel and
+                (not isinstance(ch,discord.Thread) or i.channel_id==ch.id))
+
+def day_now():
+    return datetime.datetime.now(PACIFIC).date()
+
+def saved(uid):
+    return {(d,s):n for d,s,n in db.execute("SELECT day,sku,notify FROM picks WHERE uid=? AND day>=?",(uid,day_now().isoformat()))}
+
+def numbers(buy,sale,fee,tax,shipping):
+    values=[Decimal(str(v).strip().replace("$","").replace("%","")) for v in (buy,sale,fee,tax,shipping)]
+    if any(not v.is_finite() or v<0 or v>10000000 or v.as_tuple().exponent < -4 for v in values):
+        raise ValueError
+    buy,sale,fee,tax,shipping=values
+    if not buy or fee>=100 or tax>100:
+        raise ValueError
+    cost=buy*(1+tax/100)
+    keep=1-fee/100
+    net=sale*keep-cost-shipping
+    floor=((cost+shipping)/keep).quantize(Decimal(".01"),rounding=ROUND_CEILING)
+    return net,net/cost*100,floor
+
+class Profit(discord.ui.Modal,title="Check your margin"):
+    def __init__(self,price=None):
+        super().__init__(timeout=300)
+        for label,default in [("Buy price before tax ($)",price),("Expected sale ($)",None),
+                              ("Selling fees (%)",15),("Purchase tax (%)",8),("Total shipping and other costs ($)",10)]:
+            self.add_item(discord.ui.TextInput(label=label,default=str(default) if default is not None else None,max_length=10))
+
+    async def on_submit(self,i):
+        try:
+            net,roi,floor=numbers(*(field.value for field in self.children))
+            result=f"**Estimated net   {net:+,.2f} USD**\nROI on taxed cost   {roi:+.1f}%\nBreak-even sale   ${floor:,.2f}\nBased on your inputs. Check the actual payout before buying."
+        except (InvalidOperation,ValueError,OverflowError):
+            result="Enter a positive buy price, fees under 100%, and nonnegative numbers. Use a decimal point and omit commas."
+        await i.response.send_message(result,ephemeral=True)
+
+class PrivateView(discord.ui.View):
+    async def interaction_check(self,i):
+        if member_access(i):
+            return True
+        await i.response.send_message("Open this in the deals channel to access releases.",ephemeral=True)
+        return False
+
+    async def on_error(self,i,error,item):
+        print("Member controls",type(error).__name__,flush=True)
+        if not i.response.is_done():
+            await i.response.send_message("That action didn’t finish. Reopen /drops to try again.",ephemeral=True)
+
+class Pick(PrivateView):
+    def __init__(self,uid,day,item):
+        super().__init__(timeout=600)
+        self.day,self.item=day,item
+        self.key=(uid,day.isoformat(),item["sku"])
+        self.refresh()
+
+    def refresh(self):
+        flag=saved(self.key[0]).get(self.key[1:])
+        self.save.label="Remove" if flag is not None else "Save"
+        self.notify.label="Cancel DM" if flag else "DM me 15 min before"
+        self.notify.disabled=not flag and (not self.item["ts"] or self.item["ts"]<=time.time()+900)
+
+    @discord.ui.button(label="Save",style=discord.ButtonStyle.primary)
+    async def save(self,i,button):
+        if i.user.id!=self.key[0]:
+            return
+        if button.label=="Remove":
+            db.execute("DELETE FROM picks WHERE uid=? AND day=? AND sku=?",self.key)
+            note="Removed from your saved list. Any reminder was canceled."
+        else:
+            db.execute("INSERT OR IGNORE INTO picks(uid,day,sku) VALUES (?,?,?)",self.key)
+            note="Saved. Find it under My picks in /drops."
+        self.refresh()
+        await i.response.edit_message(content=note,view=self)
+
+    @discord.ui.button(label="DM me 15 min before",style=discord.ButtonStyle.success)
+    async def notify(self,i,button):
+        if i.user.id!=self.key[0]:
+            return
+        if button.label=="Cancel DM":
+            db.execute("UPDATE picks SET notify=0 WHERE uid=? AND day=? AND sku=?",self.key)
+            note="Reminder canceled. Your pick is still saved."
+        elif not self.item["ts"] or self.item["ts"]<=time.time()+900:
+            note="This release is too close or the time is unconfirmed."
+        else:
+            db.execute("INSERT OR REPLACE INTO picks VALUES (?,?,?,1)",self.key)
+            note="Saved with a 15-minute DM reminder. Allow DMs from this server."
+        self.refresh()
+        await i.response.edit_message(content=note,view=self)
+
+    @discord.ui.button(label="Calculate")
+    async def calc(self,i,button):
+        await i.response.send_modal(Profit(evaluate_drop(self.item)[2]))
+
+class Browse(PrivateView):
+    def __init__(self,uid,mode="Today",page=0):
+        super().__init__(timeout=600)
+        picks=saved(uid)
+        rows=[]
+        if mode=="Deals":
+            rows=[(None,r[0]) for r in db.execute("SELECT body FROM recent_deals WHERE posted>? ORDER BY posted DESC LIMIT 100",(time.time()-86400,))]
+        else:
+            for offset in (range(7) if mode in ("My picks","TCG","Shoes") else [int(mode=="Tomorrow")]):
+                day=day_now()+datetime.timedelta(days=offset)
+                for item in calendar_digest(day):
+                    key=(day.isoformat(),item["sku"])
+                    if mode=="My picks" and key not in picks:
+                        continue
+                    if mode in ("Shoes","TCG") and item["cards"]!=(mode=="TCG"):
+                        continue
+                    rows.append((day,item))
+        self.mode=mode
+        self.page=min(page,max(0,(len(rows)-1)//25))
+        self.rows=rows[self.page*25:self.page*25+25]
+        self.back.disabled=self.page==0
+        self.more.disabled=(self.page+1)*25>=len(rows)
+        self.count=len(rows)
+        for opt in self.filter.options:
+            opt.default=opt.value==mode
+        if not rows:
+            self.remove_item(self.choose)
+        for j,(d,item) in enumerate(self.rows):
+            if d is None:
+                title=item.split("\n")[0].strip("*")
+                desc="Check current stock before buying"
+            else:
+                status=picks.get((d.isoformat(),item["sku"]))
+                title=item["label"]
+                desc=f"{d:%a %b %d} · {item['hour'] or 'Time TBD'} · {item['sku']}"
+                if status is not None:
+                    desc+=" · DM on" if status else " · Saved"
+            self.choose.add_option(label=title[:100],description=desc[:100],value=str(j))
+
+    def caption(self):
+        title=f"**{self.mode}** · {self.count} results · Pacific time"
+        if self.count:
+            return title+f"\nPage {self.page+1} of {(self.count+24)//25} · Choose an item below."
+        return title+"\n"+{"My picks":"Select a release and tap Save to keep it here until its date passes.",
+            "Deals":"No new shoe, TCG or NeeDoh deals posted in the past 24 hours."}.get(self.mode,"No confirmed listings here yet. Try another filter.")
+
+    @discord.ui.select(placeholder="Filter releases",options=[discord.SelectOption(label=k,value=k,description=v) for k,v in [
+        ("Today","Today’s calendar"),("Tomorrow","Next day’s releases"),("Shoes","Seven days of footwear"),
+        ("TCG","Seven days of card releases"),("Deals","Recent shoes, cards and NeeDoh"),("My picks","Saved releases and reminders")]],row=0)
+    async def filter(self,i,menu):
+        await change_page(i,menu.values[0],0)
+
+    @discord.ui.select(placeholder="Choose a product",row=1)
+    async def choose(self,i,menu):
+        day,item=self.rows[int(menu.values[0])]
+        if day is None:
+            return await i.response.send_message(item,ephemeral=True,suppress_embeds=True)
+        view=Pick(i.user.id,day,item)
+        note="Only you can see this. Saved picks expire after release day."
+        if view.notify.disabled:
+            note+=" Reminders need a confirmed time over 15 minutes away."
+        await i.response.send_message(note,embed=build_card(item,day),view=view,ephemeral=True)
+
+    @discord.ui.button(label="Previous",row=2)
+    async def back(self,i,button):
+        await change_page(i,self.mode,self.page-1)
+
+    @discord.ui.button(label="Next",row=2)
+    async def more(self,i,button):
+        await change_page(i,self.mode,self.page+1)
+
+    @discord.ui.button(label="Calculate profit",row=2,style=discord.ButtonStyle.primary)
+    async def calc(self,i,button):
+        await i.response.send_modal(Profit())
+
+async def change_page(i,mode,page):
+    view=Browse(i.user.id,mode,page)
+    await i.response.edit_message(content=view.caption(),view=view)
+
+async def show_browser(i,mode):
+    view=Browse(i.user.id,mode)
+    await i.response.send_message(view.caption(),view=view,ephemeral=True)
+
+class Hub(PrivateView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Today",custom_id="resale:today",style=discord.ButtonStyle.primary)
+    async def today(self,i,button):
+        await show_browser(i,"Today")
+
+    @discord.ui.button(label="Tomorrow",custom_id="resale:tomorrow",style=discord.ButtonStyle.primary)
+    async def tomorrow(self,i,button):
+        await show_browser(i,"Tomorrow")
+
+    @discord.ui.button(label="My picks",custom_id="resale:saved")
+    async def picks(self,i,button):
+        await show_browser(i,"My picks")
+
+    @discord.ui.button(label="Recent deals",custom_id="resale:deals",row=1)
+    async def deals(self,i,button):
+        await show_browser(i,"Deals")
+
+    @discord.ui.button(label="Profit calculator",custom_id="resale:calc",row=1)
+    async def calc(self,i,button):
+        await i.response.send_modal(Profit())
+
+    @discord.ui.button(label="How it works",custom_id="resale:help",row=1)
+    async def guide(self,i,button):
+        await i.response.send_message("**Find your next drop**\nTap Today or Tomorrow, filter by category, then select a product. Deals includes NeeDoh.\n\n**Save** keeps a release through its Pacific release day. DM reminders are optional. Cancel under My picks.\n\n**COP** means a recent size bid clears an estimated $20. **MONITOR** means uncertain. **PASS** means estimated net is zero or less. Check actual payouts and stock.\n\nUse /drops to reopen this menu or /ticket for support.",ephemeral=True)
+
+@command("Browse drops, save releases, set DM reminders and check margins privately",public=True)
+async def drops(i):
+    if not member_access(i):
+        return await i.response.send_message("Open /drops inside the deals channel.",ephemeral=True)
+    await show_browser(i,"Today")
+@tasks.loop(seconds=45)
+async def member_alerts():
+    await bot.wait_until_ready()
+    try:
+        ch=deal_channel()
+        if not ch:
+            return
+        today=day_now()
+        db.execute("DELETE FROM picks WHERE day<?",(today.isoformat(),))
+        db.execute("DELETE FROM recent_deals WHERE posted<?",(time.time()-86400,))
+        pending={}
+        for day in (today,today+datetime.timedelta(days=1)):
+            for item in calendar_digest(day):
+                if not item["ts"] or not 0<item["ts"]-time.time()<=900:
+                    continue
+                for uid, in db.execute("SELECT uid FROM picks WHERE day=? AND sku=? AND notify=1",(day.isoformat(),item["sku"])):
+                    pending.setdefault(uid,[]).append((day.isoformat(),item))
+        for uid,rows in pending.items():
+            try:
+                member=ch.guild.get_member(uid) or await ch.guild.fetch_member(uid)
+                if not ch.permissions_for(member).view_channel:
+                    db.execute("DELETE FROM picks WHERE uid=?",(uid,))
+                    continue
+                lines=[]
+                for date,item in rows:
+                    if item["ts"]<=time.time():
+                        continue
+                    if db.execute("UPDATE picks SET notify=0 WHERE uid=? AND day=? AND sku=? AND notify=1",(uid,date,item["sku"])).rowcount:
+                        lines.append(f"• {item['label']} · {item['sku']} · <t:{item['ts']}:R>")
+                if lines:
+                    body="**Your saved drops**\n"+"\n".join(lines)
+                    await member.send(body[:1800]+f"\n[Open the deals channel]({ch.jump_url})")
+            except (discord.Forbidden,discord.NotFound):
+                db.executemany("UPDATE picks SET notify=0 WHERE uid=? AND day=? AND sku=?",[(uid,d,it["sku"]) for d,it in rows])
+    except Exception as exc:
+        print("Member alert issue",type(exc).__name__,flush=True)
+
+@tasks.loop(count=1)
+async def install_controls():
+    await bot.wait_until_ready()
+    ch=deal_channel()
+    if not ch:
+        return
+    for key in db.execute("SELECT v FROM briefing_state WHERE k LIKE 'cards-' || ? || '-%' LIMIT 12",((day_now()+datetime.timedelta(days=1)).isoformat(),)).fetchall():
+        ident=int(key[0])
+        if state(f"hub-{ident}"):
+            continue
+        try:
+            msg=await ch.fetch_message(ident)
+            if msg.author.id==bot.user.id and not msg.components:
+                updated=await msg.edit(view=Hub())
+                if not updated.components:
+                    continue
+                mark(f"hub-{ident}",1)
+                print("Member controls installed",msg.jump_url,flush=True)
+        except discord.HTTPException as exc:
+            print("Member controls unavailable",exc.status,flush=True)
+
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
@@ -788,7 +1064,7 @@ if __name__ == "__main__":
         intents.message_content = False
         bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         tree = ac.CommandTree(bot)
-        for name in usage:
+        for name in [*usage,"drops"]:
             tree.add_command(globals()[name], guild=server)
         tree.error(failed)
         bot.run(os.environ["DISCORD_TOKEN"])

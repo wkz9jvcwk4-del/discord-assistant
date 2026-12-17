@@ -469,23 +469,65 @@ def calendar_digest(day):
         src=min(sources,key=list(CALENDARS).index)
         label=discord.utils.escape_markdown(title[:68])
         dollars=f" · {chr(36)}{price}" if re.fullmatch(r"\d+(\.\d+)?",str(price)) else ""
-        when=" · "+hour if hour else ""
-        ref=f"[{src}]({url})" if src in ("SNKRS","Bandai") else src
-        lines.append(f"{label} · {sku}{dollars}{when} · {ref}")
-    if not lines:
-        return ""
-    out=f"**US release agenda • {day:%a, %b %d}**\nPacific time • Times omitted where unconfirmed. Check availability and resale margins before buying."
-    for i,line in enumerate(lines):
-        if len(out)+len(line)>1740:
-            return out+f"\n+ {len(lines)-i} more listings. [Elden](https://eldenmonitors.com/calendar) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"
-        out+="\n"+line
-    return out+"\n[Elden](https://eldenmonitors.com/calendar) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"
+        order=datetime.datetime.strptime(hour.rsplit(" ",1)[0],"%I:%M %p").strftime("%H%M") if hour else "9999"
+        if src=="SNKRS" and "/launch/t/" in url:
+            buy,shop=url,"Nike SNKRS"
+        elif src=="Bandai":
+            buy,shop="https://www.target.com/s?searchTerm=one+piece+"+sku,"Target search"
+        elif src=="Elden" or re.search(r"nike|jordan|kobe|lebron",title,re.I):
+            buy,shop="https://www.nike.com/w?q="+sku,"Nike search"
+        elif re.search("new balance",title,re.I):
+            buy,shop="https://www.newbalance.com/search/?q="+sku,"New Balance search"
+        elif re.search("adidas",title,re.I):
+            buy,shop="https://www.adidas.com/us/search?q="+sku,"adidas search"
+        elif re.search("vans",title,re.I):
+            buy,shop="https://www.vans.com/en-us/search?q="+sku,"Vans search"
+        else:
+            buy,shop="https://www.google.com/search?tbm=shop&q="+quote_plus(title[:40]+" "+sku),"Shopping search"
+        if src=="Bandai":
+            market="https://www.tcgplayer.com/search/one-piece-card-game/product?productLineName=one-piece-card-game&q="+sku
+            site="TCGplayer search"
+        else:
+            market="https://stockx.com/search?s="+sku
+            site="StockX search"
+        entry=(f"**{label} · {sku}**\n"
+               f"• Release time — {hour or 'TBD'}\n"
+               f"• Purchase — [{shop}]({buy}){dollars}\n"
+               f"• Market — [{site}]({market})")
+        lines.append((order,entry))
+    return [entry for _,entry in sorted(lines,key=lambda pair:pair[0])]
+
+async def post_agenda(ch,day,entries):
+    embeds=ch.permissions_for(ch.guild.me).embed_links
+    title=f"{day:%A, %B} {day.day} • US drops • Pacific time"
+    groups=[]
+    for item in entries:
+        if not groups or len(groups[-1])+len(item)+2 > (3900 if embeds else 1870):
+            groups.append(item)
+        else:
+            groups[-1]+="\n\n"+item
+    for i,body in enumerate(groups,1):
+        key=f"{day.isoformat()}-format2-{i}"
+        if db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(key,)).fetchone():
+            continue
+        heading=title+(f"  ({i}/{len(groups)})" if len(groups)>1 else "")
+        kwargs={"allowed_mentions":discord.AllowedMentions.none()}
+        if embeds:
+            kwargs["embed"]=discord.Embed(title=heading,description=body,colour=0x23C6AD)
+        else:
+            kwargs.update(content=f"## {heading}\n{body}",suppress_embeds=True)
+        posted=await ch.send(silent=True,**kwargs)
+        db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(key,))
+        print("Agenda delivered",day,posted.jump_url,flush=True)
 
 @tasks.loop(minutes=30)
 async def calendars():
     await bot.wait_until_ready()
     try:
         now=datetime.datetime.now(PACIFIC)
+        if now.date().isoformat()=="2026-12-17" and now.hour<2:
+            channel=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
+            await post_agenda(channel,now.date(),["**Nike Ovolo \u00b7 IQ7317-001**\n\u2022 Release time \u2014 7:00 AM PST\n\u2022 Purchase \u2014 [Nike SNKRS](https://www.nike.com/launch/t/ovolo-metallic-silver-and-black) \u00b7 $190\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=IQ7317-001)", "**Air Trainer SC Low x Homerun \u00b7 IV5571-001**\n\u2022 Release time \u2014 7:00 AM PST\n\u2022 Purchase \u2014 [Nike SNKRS](https://www.nike.com/launch/t/air-trainer-sc-low-homerun-black-and-white) \u00b7 $120\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=IV5571-001)", "**Tatum 5 \u00b7 IO1746-600**\n\u2022 Release time \u2014 7:00 AM PST\n\u2022 Purchase \u2014 [Nike search](https://www.nike.com/w?q=IO1746-600) \u00b7 $135\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=IO1746-600)", "**Nike 24.7 \u00b7 IR0450-001**\n\u2022 Release time \u2014 7:00 AM PST\n\u2022 Purchase \u2014 [Nike search](https://www.nike.com/w?q=IR0450-001) \u00b7 $160\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=IR0450-001)", "**Nike 24.7 \u00b7 IR0451-001**\n\u2022 Release time \u2014 7:00 AM PST\n\u2022 Purchase \u2014 [Nike search](https://www.nike.com/w?q=IR0451-001) \u00b7 $160\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=IR0451-001)", "**Nike Ovolo \u00b7 IQ7315-001**\n\u2022 Release time \u2014 7:00 AM PST\n\u2022 Purchase \u2014 [Nike search](https://www.nike.com/w?q=IQ7315-001) \u00b7 $190\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=IQ7315-001)", "**Joe Freshgoods x New Balance 990v3 \"Chocolate Milk\" \u00b7 U9909XE**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [New Balance search](https://www.newbalance.com/search/?q=U9909XE) \u00b7 $220\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=U9909XE)", "**Joe Freshgoods x New Balance 990v3 \"Half A Day\" \u00b7 U9904WG**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [New Balance search](https://www.newbalance.com/search/?q=U9904WG) \u00b7 $220\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=U9904WG)", "**Joe Freshgoods x New Balance 990v3 \"Super Donut\" \u00b7 U99013E**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [New Balance search](https://www.newbalance.com/search/?q=U99013E) \u00b7 $220\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=U99013E)", "**New Balance 991 Luxe \u00b7 M991LK1**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [New Balance search](https://www.newbalance.com/search/?q=M991LK1) \u00b7 $270\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=M991LK1)", "**New Balance 992 \u00b7 U992GP**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [New Balance search](https://www.newbalance.com/search/?q=U992GP) \u00b7 $200\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=U992GP)", "**Lil Uzi Vert & Vans Take the Authentic to the Cosmos \u00b7 VN0010WY3TD**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [Vans search](https://www.vans.com/en-us/search?q=VN0010WY3TD) \u00b7 $100\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=VN0010WY3TD)", "**Lil Uzi Vert x Vans Old Skool 36 \u201cWhite LUV/Pink Cosmos\u201d \u00b7 VN0010X23TG**\n\u2022 Release time \u2014 TBD\n\u2022 Purchase \u2014 [Vans search](https://www.vans.com/en-us/search?q=VN0010X23TG) \u00b7 $110\n\u2022 Market \u2014 [StockX search](https://stockx.com/search?s=VN0010X23TG)"])
         if (now.hour==18 and getattr(bot,"evening_refresh",None)!=now.date()) or not getattr(bot,"calendar_checked",0) or time.time()-bot.calendar_checked>=10800:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=22)) as session:
                 await asyncio.gather(*(refresh_calendar(session,src) for src in CALENDARS if not src.startswith(("Sneaker News","SN Jordan"))))
@@ -494,10 +536,10 @@ async def calendars():
                 bot.evening_refresh=now.date()
         day=now.date()+datetime.timedelta(days=1)
         body=calendar_digest(day)
-        print("Calendar tomorrow",body.count("\n"),flush=True)
+        print("Calendar tomorrow",len(body),flush=True)
         if now.hour>=18 and body and not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(day.isoformat(),)).fetchone():
             ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
-            posted=await ch.send(body,silent=True,suppress_embeds=True)
+            posted=await post_agenda(ch,day,body)
             print("Agenda",day,posted.jump_url,flush=True)
             db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(day.isoformat(),))
     except Exception as exc:

@@ -10,8 +10,14 @@ db.execute("CREATE TABLE IF NOT EXISTS reminders(due INTEGER, body TEXT)")
 intents = discord.Intents.default()
 intents.message_content = True
 class Assistant(discord.Client):
+    async def on_ready(self):
+        guild=self.get_guild(server.id)
+        if guild and guild.me:
+            print("Mention handler ready",self.user.id==guild.me.id,"display",guild.me.display_name,flush=True)
+
     async def setup_hook(self):
-        await tree.sync(guild=server)
+        synced=await tree.sync(guild=server)
+        print("Ask registered",any(cmd.name=="ask" for cmd in synced),flush=True)
         deliver.start()
         watch.start()
         calendars.start()
@@ -179,6 +185,8 @@ async def on_message(message):
         await guide_message(message)
     if message.author.bot or message.webhook_id:
         return await monitor_feed(message)
+    if await mention_answer(message):
+        return
     if (not message.guild or message.guild.id != server.id or message.author.bot
             or message.webhook_id or not message.content.startswith("$")):
         return
@@ -193,7 +201,7 @@ async def on_message(message):
     if name == "help":
         return await ctx.send_message("\n".join(
             f"`${k} {v}`" for k,v in usage.items()
-            if ctx.user.id == owner or k in ("ping","ticket"))+"\n/drops · Private release menu")
+            if ctx.user.id == owner or k in ("ping","ticket"))+"\n/drops · Private release menu\n/ask · Ask about a release")
     if name not in usage:
         return
     command_obj = tree.get_command(name, guild=server)
@@ -1330,7 +1338,179 @@ async def show_browser(i,mode):
     view=Browse(i.user.id,mode)
     await i.response.send_message(embed=view.summary(),view=view,ephemeral=True)
 
+
+def question_words(value):
+    import unicodedata
+    value=unicodedata.normalize("NFKD",value.casefold()).encode("ascii","ignore").decode()
+    return re.findall(r"[a-z0-9]+",value)
+
+def question_matches(q):
+    tokens=set(question_words(q))
+    skip=set("i me a an and the for to of at on is are do does it that any from my in with when where what whats which how can you buy cop price retail resale time release releases drop drops dropping tomorrow today guide guides monitor monitors stock profit available link size sizes worth s".split())
+    words=tokens-skip
+    if not words:
+        return []
+    phrase=" ".join(question_words(q))
+    matches=[]
+    for offset in range(7):
+        day=day_now()+datetime.timedelta(days=offset)
+        if "today" in tokens and offset or "tomorrow" in tokens and offset!=1:
+            continue
+        for item in calendar_digest(day):
+            sku=item["sku"].lower().replace("-","")
+            title=set(question_words(item["label"]))-skip
+            hits=words & title
+            direct=bool(re.search(r"\b"+re.escape(item["sku"].lower()).replace(r"\-",r" ?")+r"\b",phrase))
+            if not direct and (not any(len(w)>=3 for w in hits) or len(hits)/len(words)<.5):
+                continue
+            score=(direct,len(hits),-len(title-hits))
+            matches.append((score,day,item))
+    if any(row[0][0] for row in matches):
+        matches=[row for row in matches if row[0][0]]
+    return [(d,it) for score,d,it in sorted(matches,key=lambda row:row[0],reverse=True)]
+
+async def answer_question(i,question):
+    send=i.response.send_message
+    if not member_access(i):
+        return await send("You need access to the deals channel to use Ask.",ephemeral=True)
+    words=set(question_words(question))
+    monitors=words & {"monitor","monitors","alerts","restocks","restock"}
+    guides=words & {"guide","guides"}
+    matches=question_matches(question)
+    if matches:
+        d,it=matches[0]
+        if monitors and len(matches)==1:
+            return await open_monitors(i,route_for(it),d,it)
+        if len(matches)>1:
+            return await send("Choose the release you meant to see prices, times and links.",
+                              view=AnswerSelect(matches[:25]),ephemeral=True)
+        return await answer_item(i,d,it)
+    if guides:
+        return await send(embed=guide_directory(i.user),ephemeral=True)
+    if monitors:
+        for name in ROUTES:
+            if set(question_words(name))<=words:
+                return await open_monitors(i,name)
+        return await send("Choose a category to see the monitors you can access.",view=MonitorMenu([]),ephemeral=True)
+    if words & {"remind","reminders","reminder","save","saved","picks","cancel"}:
+        return await send("Select a release and tap **Save** or **Remind me** for a DM about 15 minutes before a timed drop. Open **My picks** to remove it or cancel a reminder.",view=Hub(),ephemeral=True)
+    if words & {"calculate","profit","roi","fees","calculator","breakeven","margin"}:
+        return await send("Tap **Profit** to enter your costs and expected sale price. I’ll estimate your net, ROI and break-even price privately.",view=Hub(),ephemeral=True)
+    if words & {"ratings","monitoring","pass","mean","means","risk"}:
+        return await send("🟢 **COP** • Recent size bid clears $20 estimated net.\n🟡 **MONITOR** • Limited data or uncertain margin.\n🔴 **PASS** • Estimated net is zero or less.\n\nCheck actual payouts before buying.",ephemeral=True)
+    if words & {"needoh","doh","deals","deal"}:
+        return await show_browser(i,"Deals")
+    if words & {"tomorrow","today","drops","dropping","releases","shoes","sneakers","cards","tcg"}:
+        mode=next((mode for word,mode in [("tomorrow","Tomorrow"),("today","Today"),("tcg","TCG"),("cards","TCG"),("shoes","Shoes"),("sneakers","Shoes")] if word in words),"Today")
+        return await show_browser(i,mode)
+    await send("I couldn’t match that to the next seven days of releases or a help topic. Try a style code, “What drops tomorrow?” or “Where are the Pokémon monitors?” For staff help, use /ticket.",ephemeral=True)
+
+async def answer_item(i,day,item):
+    card=build_card(item,day)
+    links=guide_links(i.user,day,item)
+    if links:
+        card.add_field(name="Related team guides",value="\n".join(links),inline=False)
+    await i.response.send_message(embed=card,view=Pick(i.user.id,day,item),ephemeral=True)
+
+class AnswerSelect(PrivateView):
+    def __init__(self,matches):
+        super().__init__(timeout=480)
+        self.matches=matches
+        for idx,(day,item) in enumerate(matches):
+            self.pick.add_option(label=short_name(item["label"])[:95],description=f"{item['sku']} · {day:%b %d} · {item['hour'] or 'Time pending'}",value=str(idx))
+
+    @discord.ui.select(placeholder="Choose a release")
+    async def pick(self,i,menu):
+        await answer_item(i,*self.matches[int(menu.values[0])])
+
+
+mention_times={}
+
+class PrivateAnswer(discord.ui.View):
+    def __init__(self,user_id,question):
+        super().__init__(timeout=300)
+        self.user_id=user_id
+        self.question=question
+
+    @discord.ui.button(label="View private answer",emoji="💬",style=discord.ButtonStyle.primary)
+    async def open_answer(self,i,button):
+        if i.user.id!=self.user_id:
+            return await i.response.send_message("Mention me with your own question to get a private answer.",ephemeral=True)
+        await answer_question(i,self.question)
+
+async def mention_answer(m):
+    if not m.guild or m.guild.id!=server.id or not bot.user:
+        return False
+    tag=re.compile(fr"<@!?{bot.user.id}>")
+    if not tag.search(m.content):
+        return False
+    perms=m.channel.permissions_for(m.guild.me)
+    if not perms.view_channel or not (perms.send_messages_in_threads if isinstance(m.channel,discord.Thread) else perms.send_messages):
+        return True
+    now=time.monotonic()
+    if now-mention_times.get(m.author.id,-100)<5:
+        return True
+    mention_times[m.author.id]=now
+    if len(mention_times)>1000:
+        for uid,t in list(mention_times.items()):
+            if now-t>60:
+                mention_times.pop(uid,None)
+    question=tag.sub(" ",m.content).strip()[:250]
+    words=set(question_words(question))
+    view=None
+    card=None
+    if not words or words<={"hi","hello","hey","help","yo","there","thanks","you","thank"}:
+        reply="Hey! Ask me about a product, release time, or resale costs. Try **What drops tomorrow?** or **Where are the Pokémon monitors?**"
+    elif words & {"reminder","reminders","remind","save","saved","cancel"}:
+        reply="Use **/drops** to select a release. **Save** keeps it through release day. **Remind me** sends a DM about 15 minutes before the drop. Cancel under **My picks**."
+    elif words & {"ticket","support"}:
+        reply="Use **/ticket** to open a support channel with the server team."
+    elif words & {"roi","calculator","fees","profit","margin"} and not question_matches(question):
+        reply="Net profit is your sale price minus marketplace fees, purchase cost, tax and shipping. Open **/drops → Profit** for a private estimate."
+    else:
+        matches=question_matches(question)
+        shared=m.channel.id==int(os.environ["DEAL_CHANNEL_ID"])
+        sensitive=words & {"monitor","monitors","guide","guides","alerts","restock","restocks","picks"}
+        if shared and len(matches)==1 and not sensitive and perms.embed_links:
+            day,it=matches[0]
+            card=build_card(it,day)
+            reply=None
+        elif shared and not sensitive and not matches and words & {"today","tomorrow"}:
+            day=day_now()+datetime.timedelta(days=int("tomorrow" in words))
+            entries=calendar_digest(day)
+            reply=f"**{day:%A, %b %d}** · {len(entries)} scheduled releases (Pacific time)."
+            if entries:
+                reply+="\n"+"\n".join(f"• {it['label']} · {it['hour'] or 'Time TBD'}" for it in entries[:4])
+        elif matches or sensitive or words & {"today","tomorrow","shoes","tcg","cards","deals","needoh","drops","releases","sneakers","dropping","ratings","pass","doh"}:
+            reply="Open your answer below within five minutes. Only you can see the details."
+        else:
+            reply="I can look up upcoming releases, prices, guides and monitors. Try a product name or style code. For other questions, use **/ticket**."
+        if reply is None or matches or sensitive or words & {"today","tomorrow","shoes","tcg","cards","deals","needoh","drops","releases","sneakers","dropping","ratings","pass","doh"}:
+            view=PrivateAnswer(m.author.id,question)
+    try:
+        await m.channel.send(content=reply,embed=card,view=view,allowed_mentions=discord.AllowedMentions.none(),
+                             reference=m.to_reference(fail_if_not_exists=False) if perms.read_message_history else None,
+                             silent=True)
+    except discord.HTTPException as exc:
+        print("Mention reply unavailable",exc.status,flush=True)
+    return True
+
+
+class Question(discord.ui.Modal,title="Ask about a release"):
+    question=discord.ui.TextInput(label="What would you like to know?",placeholder="What drops tomorrow?",max_length=250,style=discord.TextStyle.paragraph)
+    async def on_submit(self,i):
+        await answer_question(i,self.question.value)
+
+@command("Ask privately about releases, prices, monitors or server guides",public=True)
+@ac.checks.cooldown(6,30)
+async def ask(i,question:ac.Range[str,1,250]):
+    await answer_question(i,question)
+
 class Hub(PrivateView):
+    @discord.ui.button(label="Ask",emoji="💬",custom_id="resale:ask",row=2,style=discord.ButtonStyle.primary)
+    async def question_button(self,i,button):
+        await i.response.send_modal(Question())
+
     @discord.ui.button(label="Release guides",emoji="📚",custom_id="resale:guides",row=2,style=discord.ButtonStyle.primary)
     async def guides(self,i,button):
         await i.response.send_message(embed=guide_directory(i.user),ephemeral=True)
@@ -1430,7 +1610,7 @@ async def install_controls():
         keys=db.execute("SELECT v FROM briefing_state WHERE k LIKE 'cards-' || ? || '-%' LIMIT 12",(day.isoformat(),)).fetchall()
         for key, in keys:
             ident=int(key)
-            flag=f"guides1-{ident}"
+            flag=f"ask1-{ident}"
             if state(flag):
                 continue
             try:
@@ -1439,9 +1619,9 @@ async def install_controls():
                     continue
                 cards=msg.embeds
                 updated=await msg.edit(view=Hub())
-                if any(getattr(b,"custom_id",None)=="resale:guides" for row in updated.components for b in row.children):
+                if any(getattr(b,"custom_id",None)=="resale:ask" for row in updated.components for b in row.children):
                     mark(flag,1)
-                    print("Guide button",len(cards),sum(bool(c.thumbnail.url) for c in updated.embeds),msg.jump_url,flush=True)
+                    print("Ask button",len(cards),sum(bool(c.thumbnail.url) for c in updated.embeds),msg.jump_url,flush=True)
             except discord.HTTPException as exc:
                 print("Member layout issue",exc.status,flush=True)
 
@@ -1455,7 +1635,7 @@ if __name__ == "__main__":
         intents.message_content = False
         bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         tree = ac.CommandTree(bot)
-        for name in [*usage,"drops"]:
+        for name in [*usage,"drops","ask"]:
             tree.add_command(globals()[name], guild=server)
         tree.error(failed)
         bot.run(os.environ["DISCORD_TOKEN"])

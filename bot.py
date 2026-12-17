@@ -219,6 +219,72 @@ def category(title):
         return "TCG"
 
 
+from html import unescape
+from urllib.parse import urlsplit, parse_qsl, urlencode, quote
+
+PRODUCT_PATHS = {
+    "amazon.com": r"/(?:dp|gp/product)/[A-Z0-9]{10}\b",
+    "walmart.com": r"^/ip/(?:[^/]+/)?\d+",
+    "target.com": r"^/p/.*A-\d+",
+    "bestbuy.com": r"^/(?:product|site)/.+/",
+    "nike.com": r"^/t/.+/",
+    "adidas.com": r"^/us/.+\.html$",
+    "newbalance.com": r"^/pd/",
+    "gamestop.com": r"/products/",
+    "pokemoncenter.com": r"^/product/",
+    "tcgplayer.com": r"^/product/\d+",
+    "crocs.com": r"^/p/",
+    "dickssportinggoods.com": r"^/p/",
+    "footlocker.com": r"^/product/",
+    "finishline.com": r"^/store/product/",
+    "zappos.com": r"/product/\d+",
+    "asos.com": r"/prd/\d+",
+    "macys.com": r"^/shop/product/",
+    "kohls.com": r"^/product/",
+    "barnesandnoble.com": r"^/w/",
+    "fivebelow.com": r"^/products/",
+    "shop.app": r"^/products/\d+",
+}
+
+def product_url(raw, depth=0):
+    if depth > 2 or len(raw)>8192:
+        return
+    try:
+        parts = urlsplit(raw)
+        params = parse_qsl(parts.query, max_num_fields=80)
+    except ValueError:
+        return
+    domain = parts.netloc.lower().removeprefix("www.")
+    if (parts.scheme == "https" and domain in PRODUCT_PATHS
+            and re.search(PRODUCT_PATHS[domain],parts.path,re.I)
+            and ".." not in parts.path and "\\" not in parts.path):
+        keep = [(k,v) for k,v in params if k.lower() in
+                {"sku","skuid","id","variant","color","size","pid","style","productid","th","psc"}
+                or k.startswith("dwvar_")]
+        path = quote(parts.path,safe="/%-._~")
+        link = "https://"+parts.netloc+path+("?" + urlencode(keep) if keep else "")
+        if len(link)<=550:
+            return link
+    for k,v in params:
+        if k.lower() in {"u","url","murl","dest","destination","redirecturl","targeturl","dl","ued"}:
+            direct = product_url(v,depth+1)
+            if direct:
+                return direct
+
+async def retailer(session, markup):
+    import asyncio
+    urls = list(dict.fromkeys(unescape(v) for v in re.findall(r"""href=["']([^"']+)["']""",markup,re.I)))
+    for url in urls[:4]:
+        if re.fullmatch(r"https://slickdeals\.net/click\?[^\s]+",url):
+            try:
+                async with session.get(url,allow_redirects=False,timeout=aiohttp.ClientTimeout(total=4)) as resp:
+                    url = resp.headers.get("Location","")
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                continue
+        direct = product_url(url)
+        if direct:
+            return direct
+
 def leads(xml, now):
     results = {}
     for item in ET.fromstring(xml).findall("./channel/item"):
@@ -248,7 +314,7 @@ def leads(xml, now):
         target = math.ceil((cost*1.08+10+20)/0.85)
         line = (f"**{kind} • {discord.utils.escape_markdown(title[:140])}**\n"
                 f"Sell for ~${target:,} to net $20 · [Deal]({url}) · [Sold comps]({sold})")
-        results[ident] = (age, line)
+        results[ident] = (age, line, item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded",""))
     return sorted(results.items(),key=lambda pair: pair[1][0])
 
 async def send_digest():
@@ -265,7 +331,12 @@ async def send_digest():
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
         async with session.get(FEED) as response:
             response.raise_for_status()
-            items = leads(await response.read(), now)
+            candidates = leads(await response.read(), now)
+        items = []
+        for ident, (age,line,markup) in candidates:
+            direct = await retailer(session, markup)
+            buy = f"[Buy at {urlsplit(direct).netloc.removeprefix('www.')}]({direct}) · " if direct and len(line)+len(direct)<1660 else ""
+            items.append((ident,(age,line.replace("[Deal](",buy+"[Slickdeals]("))))
     print("US watch candidates",len(items),flush=True)
     header = ("**US resale leads • Slickdeals**\nProfit unverified. Check stock and recent sold prices. "
               "Targets assume 8% purchase tax, free inbound shipping, $10 outbound and 15% selling fees.")

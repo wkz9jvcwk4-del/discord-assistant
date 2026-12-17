@@ -14,6 +14,7 @@ class Assistant(discord.Client):
         await tree.sync(guild=server)
         deliver.start()
         watch.start()
+        calendars.start()
 
 bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = ac.CommandTree(bot)
@@ -363,6 +364,142 @@ async def watch():
         await send_digest()
     except Exception as exc:
         print("US watch error",type(exc).__name__,getattr(exc,"status",None),flush=True)
+
+
+import asyncio
+import json
+from zoneinfo import ZoneInfo
+
+EAST = ZoneInfo("America/New_York")
+CALENDARS = {
+    "SNKRS": "https://www.nike.com/launch?s=upcoming",
+    "Bandai": "https://en.onepiece-cardgame.com/products/",
+    "Elden": "https://eldenmonitors.com/calendar",
+    "Sneaker News": "https://sneakernews.com/release-dates/",
+    "SN Jordan": "https://sneakernews.com/air-jordan-release-dates/",
+    "Nice Kicks": "https://www.nicekicks.com/sneaker-release-dates/",
+}
+db.execute("CREATE TABLE IF NOT EXISTS calendar_cache(src TEXT PRIMARY KEY, ts INTEGER, entries TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS calendar_posts(day TEXT PRIMARY KEY)")
+
+def clean_html(value):
+    return " ".join(unescape(re.sub("<[^>]*>", " ",value)).split())
+
+def launch_rows(src, page):
+    if src == "SNKRS":
+        data = json.loads(page.split('id="__NEXT_DATA__" type="application/json">')[1].split('</script>')[0])
+        products = json.loads(data["props"]["pageProps"]["initialState"])["product"]
+        times = {v["productId"]:v.get("startEntryDate") for v in products["launchViews"]["data"]["items"].values() if isinstance(v,dict) and "productId" in v}
+        paths = {}
+        for path, body in re.findall(r'href="(/launch/t/[\w-]+)"[^>]*>(.*?)</a>',page,re.S):
+            for sku in re.findall(r'-([a-z0-9]{6}-\d{3})-release-date',body,re.I):
+                paths[sku.upper()] = "https://www.nike.com"+path
+        for p in products["products"]["data"]["items"].values():
+            if p.get("isActive"):
+                yield p, times.get(p["id"]) or p.get("commerceStartDate"), paths.get(p["styleColor"],CALENDARS[src])
+    else:
+        stream = "".join(json.loads(x)[1] for x in re.findall(r'self\.__next_f\.push\((\[1,.*?\])\)</script>',page))
+        for match in re.finditer(r'\{"id":\d+,"createdAt":',stream):
+            try:
+                p,_ = json.JSONDecoder().raw_decode(stream,match.start())
+            except ValueError:
+                continue
+            if p.get("region")=="US" and p.get("type")=="upcoming" and p.get("status")=="ACTIVE":
+                yield p,p.get("finalDate"),CALENDARS[src]
+
+def records(src,page):
+    if src in ("Elden","SNKRS"):
+        for p,stamp,url in launch_rows(src,page):
+            if (not stamp or p.get("productType")!="FOOTWEAR" or p.get("currency")!="USD"
+                    or p.get("merchGroup")!="US" or p.get("exclusiveAccess")):
+                continue
+            dt=datetime.datetime.fromisoformat(stamp.replace("Z","+00:00")).astimezone(EAST)
+            yield dt.date().isoformat(),p["styleColor"],p.get("labelName") or p["title"],p.get("currentPrice"),url,dt.strftime("%I:%M %p ET").lstrip("0")
+    elif src=="Bandai":
+        for url,body in re.findall(r'href="(https://en.onepiece-cardgame.com/products/[\w-]+\.html)" class="linkListColItem">(.*?)</a>',page,re.S):
+            m=re.search(r'(?:BOOSTERS|DECKS) (.+?) \[([\w-]+)\] Release Date (\w+ \d+, \d{4})',clean_html(body))
+            if m:
+                yield datetime.datetime.strptime(m[3],"%B %d, %Y").date().isoformat(),m[2],"One Piece "+m[1],None,url,""
+    elif src=="Nice Kicks":
+        for raw in re.findall(r'data-nk-buy="([^"]+)"',page):
+            try:
+                p=json.loads(unescape(raw))
+                day=datetime.datetime.strptime(p["d"].split(" —")[0],"%b %d, %Y").date()
+                if p["sc"] and p["url"].startswith("https://www.nicekicks.com/"):
+                    yield day.isoformat(),p["sc"],re.sub(r" \w+ 20\d\d Release Date.*","",p["n"]),str(p.get("rp","")).strip("$"),p["url"],""
+            except (ValueError,TypeError,KeyError,AttributeError):
+                continue
+    else:
+        for date,body in re.findall(r'class="release-date">\s*(\w+ \d+, \d{4})\s*</span>(.*?)(?=class="release-date">\s*\w+ \d+, \d{4}|\Z)',page,re.S):
+            a=re.search(r'class="prod-name"[^>]+href="(https://sneakernews.com/[^"]+)">(.*?)</a>',body,re.S)
+            details=clean_html(body)
+            sku=re.search(r"Style Code: ([\w-]+) Region: US\b",details)
+            price=re.search(r"Retail Price: \$(\d+)",details)
+            if a and sku:
+                yield datetime.datetime.strptime(date,"%B %d, %Y").date().isoformat(),sku[1],clean_html(a[2]),price[1] if price else None,a[1],""
+
+async def refresh_calendar(session,src):
+    try:
+        async with session.get(CALENDARS[src]) as resp:
+            resp.raise_for_status()
+            rows=list(records(src,await resp.text(errors="replace")))
+        if rows:
+            db.execute("INSERT OR REPLACE INTO calendar_cache VALUES (?,?,?)",(src,time.time(),json.dumps(rows)))
+        print("Calendar",src,len(rows),flush=True)
+    except Exception as exc:
+        print("Calendar",src,type(exc).__name__,getattr(exc,"status",None),flush=True)
+
+def calendar_digest(day):
+    seen={}
+    cache=dict(db.execute("SELECT src,entries FROM calendar_cache WHERE ts>?",(time.time()-43200,)))
+    for src in CALENDARS:
+        for date,sku,title,price,url,hour in json.loads(cache.get(src,"[]")):
+            sku=sku.upper()
+            if not re.fullmatch(r"[A-Z0-9-]{4,25}",sku) or not any(c.isdigit() for c in sku):
+                continue
+            if sku in seen:
+                if seen[sku][0]==date:
+                    seen[sku][-1].add(src)
+                continue
+            seen[sku]=[date,title,price,url,hour,{src}]
+    lines=[]
+    for sku,(date,title,price,url,hour,sources) in seen.items():
+        if date!=day.isoformat() or not re.fullmatch(r"https://[^()<>\s]+",url):
+            continue
+        src=min(sources,key=list(CALENDARS).index)
+        label=discord.utils.escape_markdown(title[:68])
+        dollars=f" · {chr(36)}{price}" if re.fullmatch(r"\d+(\.\d+)?",str(price)) else ""
+        when=" · "+hour if hour else ""
+        lines.append(f"**{label}** · {sku}{dollars}{when} · [{src}]({url})")
+    if not lines:
+        return ""
+    out=f"**US release watch • {day:%a, %b %d}**\nScheduled drops only. Check availability and resale margins before buying."
+    for i,line in enumerate(lines):
+        if len(out)+len(line)>1810:
+            return out+f"\n+ {len(lines)-i} more listings. [Elden](https://eldenmonitors.com/calendar) · [Nice Kicks](https://www.nicekicks.com/sneaker-release-dates/)"
+        out+="\n"+line
+    return out
+
+@tasks.loop(minutes=30)
+async def calendars():
+    await bot.wait_until_ready()
+    try:
+        now=datetime.datetime.now(EAST)
+        if (now.hour==18 and getattr(bot,"evening_refresh",None)!=now.date()) or not getattr(bot,"calendar_checked",0) or time.time()-bot.calendar_checked>=10800:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=22)) as session:
+                await asyncio.gather(*(refresh_calendar(session,src) for src in CALENDARS))
+            bot.calendar_checked=time.time()
+            if now.hour==18:
+                bot.evening_refresh=now.date()
+        day=now.date()+datetime.timedelta(days=1)
+        body=calendar_digest(day)
+        print("Calendar tomorrow",body.count("\n"),flush=True)
+        if now.hour>=18 and body and not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(day.isoformat(),)).fetchone():
+            ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
+            await ch.send(body,silent=True,suppress_embeds=True)
+            db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(day.isoformat(),))
+    except Exception as exc:
+        print("Calendar error",type(exc).__name__,flush=True)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):

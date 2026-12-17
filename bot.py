@@ -18,6 +18,8 @@ class Assistant(discord.Client):
     async def setup_hook(self):
         synced=await tree.sync(guild=server)
         print("Ask registered",any(cmd.name=="ask" for cmd in synced),flush=True)
+        self.add_view(Studio())
+        studio_tick.start()
         deliver.start()
         watch.start()
         calendars.start()
@@ -1625,6 +1627,167 @@ async def install_controls():
             except discord.HTTPException as exc:
                 print("Member layout issue",exc.status,flush=True)
 
+import io
+from PIL import Image, ImageDraw, ImageFont
+
+db.execute("CREATE TABLE IF NOT EXISTS social(k TEXT PRIMARY KEY, data TEXT)")
+def social_get(k):
+    row=db.execute("SELECT data FROM social WHERE k=?",(str(k),)).fetchone()
+    return json.loads(row[0]) if row else None
+
+def social_save(k,data):
+    db.execute("INSERT OR REPLACE INTO social VALUES(?,?)",(str(k),json.dumps(data)))
+
+def artwork(d):
+    files=[]
+    for h,name in [(1350,"feed"),(1920,"story")]:
+        im=Image.linear_gradient("L").resize((1080,h)).convert("RGB")
+        from PIL import ImageOps
+        im=ImageOps.colorize(im.convert("L"),"#245d9d","#04112d")
+        p=ImageDraw.Draw(im)
+        y=h//2
+        lime="#caff42"
+        for w in (420,290,115):
+            p.ellipse((540-w,y-420,540+w,y+420),outline="#34649b",width=4)
+        def line(t,a,size,col="white"):
+            t=t.upper()
+            while True:
+                f=ImageFont.load_default(size=size)
+                if p.textlength(t,font=f)<950 or size<=12: break
+                size-=2
+            p.text((540,y+a),t,font=f,anchor="mm",fill=col,stroke_width=size//40)
+        line("A T L A S    /    LOS ANGELES",-486,38)
+        p.rounded_rectangle((232,y-393,848,y-306),43,lime)
+        line(d["tag"],-348,40,"#071b39")
+        t=d["title"]
+        cut=min((i for i,c in enumerate(t) if c==" "),key=lambda i:abs(i-len(t)/2),default=len(t))
+        if len(t)>15 and cut<len(t):
+            line(t[:cut],-162,106)
+            line(t[cut+1:],-46,106)
+        else: line(t,-106,116)
+        line(d["fact"],110,78,lime)
+        line(d["hook"],260,46)
+        p.line((80,y+383,1000,y+383),fill="#6493bf",width=3)
+        line("@ATLAS.LOSANGELES    /    JOIN VIA BIO",465,36)
+        buf=io.BytesIO()
+        im.save(buf,"PNG")
+        buf.seek(0)
+        files.append(discord.File(buf,filename=name+".png"))
+    return files
+
+def social_card(d):
+    e=discord.Embed(title=d["status"]+"  /  "+d["title"],description=d["caption"],color=0x2969be)
+    e.add_field(name="Reel • 12 seconds",value=f'0–3s   {d["hook"]}\n3–8s   Show {d["title"]} and overlay “{d["fact"]}”.\n8–12s   Show the fee breakdown or release guide with private details hidden. End on Join Atlas via bio.',inline=False)
+    e.add_field(name="Story poll",value="Would you buy?   •   Cop / Pass",inline=False)
+    e.add_field(name="Private review",value=d["source"]+"\nCheck price, timing and availability before sharing.",inline=False)
+    e.set_footer(text="Feed + Story attached  •  Approval does not publish")
+    return e
+
+social_lock=asyncio.Lock()
+async def revise(i,action,version=None,values=None):
+    await i.response.defer()
+    async with social_lock:
+        d=social_get(i.message.id)
+        if i.user.id!=owner or not d or d["status"]!="DRAFT" or (version is not None and version!=d["v"]):
+            return await i.followup.send("Draft changed or unavailable.",ephemeral=True)
+        d["v"]+=1
+        if values:
+            d.update(values)
+        elif action=="Regenerate":
+            d["hook"]=["Cop or pass?","Worth the checkout?","What would you pay?"][d["v"]%3]
+            d["caption"]=d["hook"]+"\n"+d["body"]
+        else:
+            d["status"]="READY" if action=="Approve" else "REJECTED"
+        active=d["status"]=="DRAFT"
+        extra={"attachments":await asyncio.to_thread(artwork,d)} if active else {}
+        await i.message.edit(embed=social_card(d),view=Studio() if active else None,**extra)
+        social_save(i.message.id,d)
+
+class CopyEdit(discord.ui.Modal,title="Edit Atlas draft"):
+    def __init__(self,d):
+        super().__init__()
+        self.version=d["v"]
+        self.fields={}
+        for k,n in [("title",72),("fact",55),("hook",54),("caption",1500)]:
+            box=discord.ui.TextInput(label=k.title(),default=d[k],max_length=n,style=discord.TextStyle.paragraph if k=="caption" else discord.TextStyle.short)
+            self.add_item(box)
+            self.fields[k]=box
+    async def on_submit(self,i):
+        await revise(i,"Edit",self.version,{k:v.value for k,v in self.fields.items()})
+
+class Studio(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for name,style in [("Approve",3),("Edit",1),("Regenerate",2),("Reject",4)]:
+            b=discord.ui.Button(label=name,style=discord.ButtonStyle(style),custom_id="atlasstudio:"+name)
+            b.callback=self.click
+            self.add_item(b)
+    async def click(self,i):
+        if i.user.id!=owner:
+            return await i.response.send_message("Owner only.",ephemeral=True)
+        action=i.data["custom_id"].split(":")[-1]
+        if action=="Edit":
+            return await i.response.send_modal(CopyEdit(social_get(i.message.id)))
+        await revise(i,action)
+
+async def studio_channel(g):
+    key="studio-"+str(g.id)
+    cid=social_get(key)
+    if cid:
+        ch=g.get_channel(cid)
+        if ch and ch.overwrites_for(g.default_role).view_channel is False and all(o.view_channel!=True or u.id in (owner,g.me.id) for u,o in ch.overwrites.items()):
+            return ch
+    elif g.me.guild_permissions.manage_channels:
+        try:
+            user=await g.fetch_member(owner)
+            allow=discord.PermissionOverwrite(view_channel=True,send_messages=True,attach_files=True,embed_links=True,read_message_history=True)
+            ch=await g.create_text_channel("atlas-social",overwrites={g.default_role:discord.PermissionOverwrite(view_channel=False),g.me:allow,user:allow},reason="Private Instagram draft review")
+            social_save(key,ch.id)
+            return ch
+        except discord.HTTPException as ex:
+            print("Studio channel unavailable",ex.code,flush=True)
+    return await (await bot.fetch_user(owner)).create_dm()
+
+async def draft(ch,key,title,tag,fact,body,source):
+    if social_get(key): return
+    hook="Cop or pass?"
+    body+= "\n\nJoin Atlas through the link in bio. @atlas.losangeles"
+    d=dict(title=title,tag=tag,fact=fact,body=body,hook=hook,caption=hook+"\n"+body,source=source,status="DRAFT",v=0)
+    m=await ch.send(embed=social_card(d),files=await asyncio.to_thread(artwork,d),view=Studio())
+    social_save(m.id,d)
+    social_save(key,m.id)
+    print("Studio delivered",ch.type.name,ch.id,m.id,flush=True)
+
+@tasks.loop(minutes=10)
+async def studio_tick():
+    await bot.wait_until_ready()
+    try:
+        g=bot.get_guild(server.id)
+        if not g: return
+        ch=await studio_channel(g)
+        await draft(ch,"sample-v1","$60 in. $112 out.","FLIP MATH","$20.40 NET","What’s left on a $112 sale? In this example, subtract $60 retail, $4.80 tax, $16.80 selling fees and $10 shipping. You keep $20.40 before other expenses. Save this for your next flip. #Reselling","Illustrative only • free inbound shipping")
+        day=day_now()+datetime.timedelta(days=1)
+        key="agenda-"+day.isoformat()
+        if not social_get(key):
+            picks=[(evaluate_drop(it),it) for it in calendar_digest(day)]
+            picks=[p for p in picks if p[0][0]!="PASS"]
+            if picks:
+                (rating,rank,price,q,metrics),it=max(picks,key=lambda p:p[0][1])
+                title=it["label"].replace(chr(92),"")
+                fact=day.strftime("%b %d")+(f"  /  ${price:g} retail" if price else "")
+                await draft(ch,key,title,"RELEASE WATCH",fact,f"{title} • {fact}. Check recent sold prices and fees before checkout. Would you go for this one?",it["url"][:600]+"\n"+metrics+" • "+ASSUMPTIONS)
+        for channel,stamp,codes in sorted(guide_index.copy().values(),key=lambda r:r[1],reverse=True):
+            c=g.get_channel(channel)
+            if not c or not guide_root(c) or not time.time()-86400<stamp<=time.time(): continue
+            title=c.name.replace("-"," ")[:68]
+            if not re.search(r"nee\s*doh|pok[eé]mon|one piece|tcg|jordan|nike|dunk|kobe|new balance|adidas|vans|sneaker",title,re.I): continue
+            k=f"guide-draft-{channel}-{day_now()}"
+            if social_get(k): continue
+            await draft(ch,k,title,"ATLAS WATCH","RELEASE GUIDE",f"Watching {title}? Check the Atlas guide for release details. What’s your target price?",c.jump_url)
+            break
+    except Exception:
+        logging.exception("Studio failed")
+
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
         raise SystemExit("Set DISCORD_TOKEN in Railway Variables and redeploy.")
@@ -1639,3 +1802,4 @@ if __name__ == "__main__":
             tree.add_command(globals()[name], guild=server)
         tree.error(failed)
         bot.run(os.environ["DISCORD_TOKEN"])
+

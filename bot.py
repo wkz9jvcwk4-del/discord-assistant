@@ -22,7 +22,10 @@ class Assistant(discord.Client):
         self.on_message=on_message
         self.on_message_edit=monitor_edit
         self.on_raw_message_delete=monitor_delete
+        self.on_raw_message_edit=guide_raw_edit
+        self.on_raw_bulk_message_delete=guide_bulk_delete
         seed_monitors.start()
+        refresh_guides.start()
         print("Member tools ready",flush=True)
 
 bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
@@ -172,6 +175,8 @@ async def arguments(ctx, name, body):
 
 @bot.event
 async def on_message(message):
+    if guide_root(message.channel):
+        await guide_message(message)
     if message.author.bot or message.webhook_id:
         return await monitor_feed(message)
     if (not message.guild or message.guild.id != server.id or message.author.bot
@@ -931,8 +936,122 @@ def route_for(item):
         return "Nike"
     return "Sneakers"
 
+
+GUIDE_ROOTS=tuple(int(v) for v in os.getenv("GUIDE_CHANNEL_IDS","").split(",") if v.isdigit())
+guide_index={}
+guide_ready=set()
+
+def guide_root(ch):
+    if not isinstance(ch,discord.TextChannel):
+        return None
+    if ch.id in GUIDE_ROOTS:
+        return ch.id
+    return ch.category_id if ch.category_id in GUIDE_ROOTS else None
+
+def guide_channels(member):
+    return [ch for ch in member.guild.text_channels if guide_root(ch) and can_open(ch,member)]
+
+def index_guide(msg):
+    ch=msg.channel
+    if not guide_root(ch) or not can_open(ch,ch.guild.me) or msg.author.id==bot.user.id:
+        return
+    stamp=int(msg.created_at.timestamp())
+    if stamp<time.time()-14*86400:
+        return
+    body=msg.content+" "+" ".join(json.dumps(e.to_dict(),ensure_ascii=False) for e in msg.embeds)
+    codes=frozenset(sku for sku,rx in monitor_catalog.items() if rx.search(body))
+    guide_index[msg.id]=(ch.id,stamp,codes)
+    if len(guide_index)>5000:
+        guide_index.pop(next(iter(guide_index)))
+
+async def guide_message(message):
+    if message.guild and message.guild.id==server.id and guide_root(message.channel):
+        index_guide(message)
+
+async def guide_raw_edit(payload):
+    if payload.guild_id!=server.id:
+        return
+    ch=bot.get_channel(payload.channel_id)
+    if not guide_root(ch) or not can_open(ch,ch.guild.me):
+        return
+    try:
+        index_guide(await ch.fetch_message(payload.message_id))
+    except discord.NotFound:
+        guide_index.pop(payload.message_id,None)
+    except discord.HTTPException:
+        pass
+
+async def guide_bulk_delete(payload):
+    if payload.guild_id==server.id:
+        for ident in payload.message_ids:
+            guide_index.pop(ident,None)
+
+@tasks.loop(minutes=15)
+async def refresh_guides():
+    await bot.wait_until_ready()
+    guild=bot.get_guild(server.id)
+    if not guild:
+        return
+    for _ in range(45):
+        if getattr(bot,"calendar_checked",0):
+            break
+        await asyncio.sleep(1)
+    load_monitor_skus()
+    channels=guide_channels(guild.me)
+    ids={ch.id for ch in channels}
+    guide_ready.intersection_update(ids)
+    cutoff=discord.utils.utcnow()-datetime.timedelta(days=14)
+    for mid,(cid,ts,_) in list(guide_index.items()):
+        if cid not in ids or ts<cutoff.timestamp():
+            guide_index.pop(mid,None)
+    for ch in channels:
+        try:
+            async for m in ch.history(limit=12 if ch.id in guide_ready else 50,after=cutoff,oldest_first=False):
+                index_guide(m)
+            guide_ready.add(ch.id)
+        except discord.HTTPException:
+            continue
+    matches=sum(bool(codes) for _,_,codes in guide_index.values())
+    print("Guide coverage",len(guide_ready),len(ids),"posts",len(guide_index),"code matches",matches,flush=True)
+
+def guide_links(member,day,item):
+    matches=[]
+    for ch in guide_channels(member):
+        mid=max((mid for mid,(cid,stamp,codes) in guide_index.items()
+                 if cid==ch.id and item["sku"] in codes and stamp>time.time()-14*86400),default=None)
+        if mid:
+            matches.append((0,f"{ch.mention}  ·  [Matching post]({ch.jump_url}/{mid})"))
+        elif related_guide(ch,day,item):
+            matches.append((1,ch.mention))
+    return [v for _,v in sorted(matches)[:4]]
+
+def guide_directory(member):
+    card=panel("📚  Release guides","Open a channel to read the team’s notes. Times show recent posts. Check current prices and availability before buying.",VIOLET,"Private view  •  Your channel permissions apply")
+    channels=guide_channels(member)
+    for root in GUIDE_ROOTS:
+        group=[c for c in channels if guide_root(c)==root]
+        if not group:
+            continue
+        recent={}
+        for mid,(cid,stamp,_) in guide_index.items():
+            recent[cid]=max(recent.get(cid,(0,0)),(stamp,mid))
+        lines=[]
+        for ch in sorted(group,key=lambda c:recent.get(c.id,(0,0)),reverse=True)[:12]:
+            ts,mid=recent.get(ch.id,(0,0))
+            line=ch.mention+(f"  ·  [Latest]({ch.jump_url}/{mid})  <t:{ts}:R>" if mid else "")
+            if len("\n".join(lines+[line]))>960:
+                break
+            lines.append(line)
+        if len(group)>len(lines):
+            lines.append(f"+ {len(group)-len(lines)} more in this category")
+        card.add_field(name=group[0].category.name[:200],value="\n".join(lines),inline=False)
+    if not channels:
+        card.description="No release guides are currently visible to you."
+    return card
+
+
 def related_guide(ch,day,item):
-    if group_of(ch) not in GUIDES or day.strftime("%m-%d") not in ch.name:
+    if not guide_root(ch) or day.strftime("%m-%d") not in ch.name:
         return False
     def tokens(v):
         return set(re.findall("[a-z0-9]+",v.lower()))-{"nike","air","the","x","us","mens","wmns","retro","og","low","high","shoes"}
@@ -977,6 +1096,7 @@ def remove_monitor_hits(ident):
         monitor_hits.remove(hit)
 
 async def monitor_delete(payload):
+    guide_index.pop(payload.message_id,None)
     if payload.guild_id==server.id:
         remove_monitor_hits(payload.message_id)
 
@@ -1015,9 +1135,9 @@ def monitor_panel(member,route,day=None,item=None):
                 break
         card.description=f"**{item['sku']}**   ·   {day:%b %d}   ·   {item['hour'] or 'Time pending'}"
         card.add_field(name="Matching alerts  ·  Last 24 hours",value="\n".join(hits.values()) or "No recent exact code match found. Stock is unknown.",inline=False)
-        guides=[c.mention for c in guild.text_channels if related_guide(c,day,item) and can_open(c,member)]
+        guides=guide_links(member,day,item)
         if guides:
-            card.add_field(name="Related release guides",value="  ".join(guides[:3]),inline=False)
+            card.add_field(name="Related release guides",value="\n".join(guides[:3]),inline=False)
     links=[]
     for c in channels:
         stamp=monitor_seen.get(c.id)
@@ -1044,14 +1164,6 @@ async def seed_monitors():
             break
         await asyncio.sleep(1)
     load_monitor_skus()
-    for raw in os.getenv("GUIDE_CHANNEL_IDS","").split(","):
-        if not raw.isdigit():continue
-        ch=guild.get_channel_or_thread(int(raw))
-        if ch is None:
-            print("Guide unavailable",raw,flush=True)
-            continue
-        children=getattr(ch,"text_channels",[])
-        print("Guide check",raw,str(ch.type),ch.name,can_open(ch,guild.me),len(children),sum(can_open(c,guild.me) for c in children),flush=True)
     channels={c.id:c for route in ROUTES for c in monitors_for(guild,guild.me,route)}
     print("Monitor routes",len(channels),"codes",len(monitor_catalog),flush=True)
     for ch in channels.values():
@@ -1068,6 +1180,10 @@ class Pick(PrivateView):
     @discord.ui.button(label="Monitors",emoji="📡",row=1,style=discord.ButtonStyle.primary)
     async def monitors(self,i,button):
         await open_monitors(i,route_for(self.item),self.day,self.item)
+
+    @discord.ui.button(label="Release guides",emoji="📚",row=1)
+    async def guides(self,i,button):
+        await i.response.send_message(embed=guide_directory(i.user),ephemeral=True)
 
     def __init__(self,uid,day,item):
         super().__init__(timeout=600)
@@ -1188,7 +1304,11 @@ class Browse(PrivateView):
         note="Remind me sends a DM 15 minutes before release. Saved picks expire after release day."
         if view.notify.disabled:
             note+=" Reminders need a confirmed time over 15 minutes away."
-        await i.response.send_message(note,embed=build_card(item,day),view=view,ephemeral=True)
+        card=build_card(item,day)
+        links=guide_links(i.user,day,item)
+        if links:
+            card.add_field(name="📚  Related team guides",value="\n".join(links),inline=False)
+        await i.response.send_message(note,embed=card,view=view,ephemeral=True)
 
     @discord.ui.button(label="Previous",row=2)
     async def back(self,i,button):
@@ -1211,6 +1331,10 @@ async def show_browser(i,mode):
     await i.response.send_message(embed=view.summary(),view=view,ephemeral=True)
 
 class Hub(PrivateView):
+    @discord.ui.button(label="Release guides",emoji="📚",custom_id="resale:guides",row=2,style=discord.ButtonStyle.primary)
+    async def guides(self,i,button):
+        await i.response.send_message(embed=guide_directory(i.user),ephemeral=True)
+
     @discord.ui.button(label="Monitors",emoji="📡",custom_id="resale:monitors",row=2,style=discord.ButtonStyle.success)
     async def monitors(self,i,button):
         items=message_items(i.message)
@@ -1306,7 +1430,7 @@ async def install_controls():
         keys=db.execute("SELECT v FROM briefing_state WHERE k LIKE 'cards-' || ? || '-%' LIMIT 12",(day.isoformat(),)).fetchall()
         for key, in keys:
             ident=int(key)
-            flag=f"monitors1-{ident}"
+            flag=f"guides1-{ident}"
             if state(flag):
                 continue
             try:
@@ -1315,9 +1439,9 @@ async def install_controls():
                     continue
                 cards=msg.embeds
                 updated=await msg.edit(view=Hub())
-                if any(getattr(b,"custom_id",None)=="resale:monitors" for row in updated.components for b in row.children):
+                if any(getattr(b,"custom_id",None)=="resale:guides" for row in updated.components for b in row.children):
                     mark(flag,1)
-                    print("Member layout",len(cards),sum(bool(c.thumbnail.url) for c in updated.embeds),msg.jump_url,flush=True)
+                    print("Guide button",len(cards),sum(bool(c.thumbnail.url) for c in updated.embeds),msg.jump_url,flush=True)
             except discord.HTTPException as exc:
                 print("Member layout issue",exc.status,flush=True)
 

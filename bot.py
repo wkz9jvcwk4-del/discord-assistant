@@ -328,20 +328,6 @@ async def send_digest():
     if not perms.view_channel or not (perms.send_messages_in_threads if isinstance(ch,discord.Thread) else perms.send_messages):
         print("Delivery permissions",perms.view_channel,perms.send_messages,flush=True)
         return
-    if now < datetime.datetime.fromisoformat("2026-12-17T08:10:00+00:00").timestamp():
-        db.execute("CREATE TABLE IF NOT EXISTS one_time_posts (id TEXT PRIMARY KEY)")
-        if db.execute("INSERT OR IGNORE INTO one_time_posts VALUES ('dec18-2026-watch')").rowcount:
-            msg = await ch.send(
-                "**Tomorrow’s US drop • Friday, Dec 18, 2026**\n"
-                "👟 **Nike Caitlin 1 “Christmas” • JA4289-300**\n"
-                "[Nike SNKRS • $160](https://www.nike.com/launch/t/caitlin-1-christmas-electric-green-and-metallic-silver) · **10 AM ET / 7 AM PT** · [Check StockX bids](https://stockx.com/nike-caitlin-1-christmas-womens)\n\n"
-                "**Watch US women’s 14** — $245 bid → **$25.45 estimated profit**\n"
-                "US women’s 10 — $235 bid → $16.95 estimated profit\n\n"
-                "Look for **$239+** to clear $20 assuming 8% purchase tax, free inbound shipping, 15% selling fees and $10 shipping out. These are Dec 17 bid snapshots, not completed sales. Check your exact size and payout before buying. Bids can disappear before delivery. Only sell when you can meet the shipping deadline.\n\n"
-                "🃏 **One Piece • Pass at MSRP for resale**\n"
-                "[ST-37](https://en.onepiece-cardgame.com/products/st37.html) and [ST-38](https://en.onepiece-cardgame.com/products/st38.html) also drop Friday at $16.99 each. [ST-37 market](https://www.tcgplayer.com/product/735362) $20.68 · [ST-38 market](https://www.tcgplayer.com/product/735364) $23.32. Even the higher price leaves about $1.47 before shipping after tax and fees.",
-                silent=True,suppress_embeds=True,allowed_mentions=discord.AllowedMentions.none())
-            print("Preview sent",msg.jump_url,flush=True)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
         async with session.get(FEED) as response:
             response.raise_for_status()

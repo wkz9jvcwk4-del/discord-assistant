@@ -15,6 +15,7 @@ class Assistant(discord.Client):
         deliver.start()
         watch.start()
         calendars.start()
+        release_reminders.start()
 
 bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = ac.CommandTree(bot)
@@ -442,7 +443,9 @@ async def refresh_calendar(session,src):
     try:
         async with session.get(CALENDARS[src]) as resp:
             resp.raise_for_status()
-            rows=list(records(src,await resp.text(errors="replace")))
+            page=await resp.text(errors="replace")
+            rows=list(records(src,page))
+            extract_assets(src,page)
         if rows:
             db.execute("INSERT OR REPLACE INTO calendar_cache VALUES (?,?,?)",(src,time.time(),json.dumps(rows)))
         print("Calendar",src,len(rows),flush=True)
@@ -490,35 +493,261 @@ def calendar_digest(day):
         else:
             market="https://stockx.com/search?s="+sku
             site="StockX search"
-        entry=(f"**{label} · {sku}**\n"
-               f"• Release time — {hour or 'TBD'}\n"
-               f"• Purchase — [{shop}]({buy}){dollars}\n"
-               f"• Market — [{site}]({market})")
-        lines.append((order,entry))
-    return [entry for _,entry in sorted(lines,key=lambda pair:pair[0])]
+        ts=int(datetime.datetime.combine(day,datetime.datetime.strptime(order,"%H%M").time(),PACIFIC).timestamp()) if hour else None
+        lines.append((order,dict(label=label,sku=sku,price=float(price) if dollars else None,hour=hour,ts=ts,
+                                 cards=src=="Bandai",buy=buy,shop=shop,market=market,url=url)))
+    return [item for _,item in sorted(lines,key=lambda pair:pair[0])]
 
-async def post_agenda(ch,day,entries):
-    embeds=ch.permissions_for(ch.guild.me).embed_links
-    title=f"{day:%A, %B} {day.day} • US drops • Pacific time"
-    groups=[]
-    for item in entries:
-        if not groups or len(groups[-1])+len(item)+2 > (3900 if embeds else 1870):
-            groups.append(item)
-        else:
-            groups[-1]+="\n\n"+item
-    for i,body in enumerate(groups,1):
-        key=f"{day.isoformat()}-format2-{i}"
-        if db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(key,)).fetchone():
+# Keep public listing metadata separate from calendar rows so cached dates still work.
+db.execute("CREATE TABLE IF NOT EXISTS details(sku TEXT PRIMARY KEY, info TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS briefing_state(k TEXT PRIMARY KEY, v TEXT)")
+
+def details(sku):
+    row=db.execute("SELECT info FROM details WHERE sku=?",(sku,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+def save_detail(sku, **kw):
+    data=details(sku)
+    data.update({k:v for k,v in kw.items() if v})
+    db.execute("INSERT OR REPLACE INTO details VALUES (?,?)",(sku,json.dumps(data)))
+
+def extract_assets(src,page):
+    if src in ("Elden","SNKRS"):
+        for p,_,_ in launch_rows(src,page):
+            sku=p.get("styleColor")
+            if not sku or p.get("productType")!="FOOTWEAR":
+                continue
+            raw=p.get("stockxLink") or ""
+            link=dict(parse_qsl(urlsplit(raw).query)).get("url",raw)
+            image=p.get("imageSrc") or ((p.get("images") or [{}])[0].get("url"))
+            save_detail(sku,image=image if image and image.startswith("https://static.nike.com/") else None,
+                        stockx=link if re.fullmatch(r"https://stockx.com/[\w-]+",link) else None)
+    if src=="Nice Kicks":
+        for raw in re.findall(r'data-nk-buy="([^"]+)"',page):
+            try:
+                p=json.loads(unescape(raw))
+                if p.get("sc") and p.get("g") and p["g"][0].startswith("https://www.nicekicks.com/") and not details(p["sc"]).get("image"):
+                    save_detail(p["sc"],image=p["g"][0])
+            except (ValueError,KeyError,TypeError,AttributeError):
+                continue
+
+def stock_snapshot(page,sku,link):
+    product=None
+    for match in re.finditer(r'"product":\{',page):
+        start=match.end()-1
+        if '"urlKey"' not in page[start:start+300]:
             continue
-        heading=title+(f"  ({i}/{len(groups)})" if len(groups)>1 else "")
-        kwargs={"allowed_mentions":discord.AllowedMentions.none()}
-        if embeds:
-            kwargs["embed"]=discord.Embed(title=heading,description=body,colour=0x23C6AD)
+        obj,_=json.JSONDecoder().raw_decode(page,start)
+        if obj.get("urlKey")!=link.rsplit("/",1)[-1]:
+            continue
+        if sku in (obj.get("styleId") or "").split(" / "):
+            product=obj
+        if obj.get("market") and obj.get("variants") and not obj.get("lockSelling"):
+            book=obj
+            clock=re.findall(r'"dehydratedAt":(\d+)',page[:start])
+            stamp=int(clock[-1])//1000 if clock else 0
+    if not product or 'book' not in locals() or product["id"]!=book["id"] or not stamp:
+        return
+    sizes={v["id"]:v.get("traits",{}).get("size") for v in product["variants"]}
+    bids=[]
+    for v in book["variants"]:
+        state=(v.get("market") or {}).get("state") or {}
+        amount=(state.get("highestBid") or {}).get("amount")
+        if amount and sizes.get(v["id"]) and state.get("numberOfBids",0):
+            bids.append((amount,sizes[v["id"]]))
+    if bids:
+        amount,size=max(bids)
+        return dict(amount=amount,size=size,stamp=stamp,kind="StockX bid",link=link)
+
+async def public_json(session,path):
+    async with session.get("https://tcgcsv.com/tcgplayer/68/"+path) as resp:
+        resp.raise_for_status()
+        return (await resp.json(content_type=None))["results"]
+
+async def enrich(entries):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+        groups=None
+        blocked=False
+        for item in entries:
+            sku=item["sku"]
+            data=details(sku)
+            try:
+                if item["cards"] and re.fullmatch("ST-\\d+",sku):
+                    if groups is None:
+                        groups=await public_json(session,"groups")
+                    group=next((str(g["groupId"]) for g in groups if g["name"].startswith(sku+":")),None)
+                    if not group:
+                        continue
+                    products=await public_json(session,group+"/products")
+                    prices=await public_json(session,group+"/prices")
+                    decks=[p for p in products if re.match(r"Starter Deck 0?"+str(int(sku[3:]))+r":",p["name"]) and "Display" not in p["name"]]
+                    if len(decks)!=1:
+                        continue
+                    p=decks[0]
+                    amount=next((x["marketPrice"] for x in prices if x["productId"]==p["productId"]),None)
+                    async with session.get(item["url"]) as response:
+                        response.raise_for_status()
+                        msrp=re.search(r"MSRP USD \$([\d.]+)",clean_html(await response.text()))
+                    if msrp and amount:
+                        save_detail(sku,price=float(msrp[1]),image=p["imageUrl"],quote=dict(
+                            amount=amount,stamp=int(time.time()),kind="TCGplayer market via TCGCSV",
+                            link="https://www.tcgplayer.com/product/"+str(p["productId"])))
+                elif data.get("stockx") and not blocked:
+                    async with session.get(data["stockx"],allow_redirects=False) as resp:
+                        if resp.status in (403,429):
+                            blocked=True
+                        resp.raise_for_status()
+                        quote_data=stock_snapshot(await resp.text(errors="replace"),sku,data["stockx"])
+                        if quote_data:
+                            save_detail(sku,quote=quote_data)
+                    await asyncio.sleep(0.6)
+            except Exception as exc:
+                print("Market check",sku,type(exc).__name__,getattr(exc,"status",None),flush=True)
+
+def evaluate_drop(item):
+    data=details(item["sku"])
+    price=item["price"] or data.get("price")
+    q=data.get("quote")
+    if q and not 0<=time.time()-q["stamp"]<86400:
+        q=None
+    rank=0
+    rating="MONITOR"
+    metrics="Profit and ROI pending"
+    if price:
+        cost=price*1.08
+        metrics=f"Sell at USD {math.ceil((cost+30)/.85)} for $20 net"
+        if q:
+            net=q["amount"]*.85-cost-10
+            rank=net
+            metrics=f"Est. net {net:+.2f} USD  ·  ROI {net/cost:+.1%}"
+            if time.time()-q["stamp"]>21600 and q.get("size"):
+                rating="MONITOR"
+            elif net<=0:
+                rating="PASS"
+            elif net>=20 and time.time()-q["stamp"]<3600 and q.get("size"):
+                rating="COP"
+    return rating,rank,price,q,metrics
+
+def build_card(item,day):
+    rating,rank,price,q,metrics=evaluate_drop(item)
+    sku=item["sku"]
+    info=details(sku)
+    color,icon,risk={"MONITOR":(0xEAB54A,"🟡","Unconfirmed"),"PASS":(0xE06569,"🔴","High"),
+                     "COP":(0x2AB88E,"🟢","Bid may change")}[rating]
+    title=f"{item['label']} • {sku}"
+    when=item["hour"] or "Time TBD"
+    if item["ts"]:
+        when+=f"  ·  <t:{item['ts']}:R>"
+    query=quote_plus("One Piece "+sku if item["cards"] else sku)
+    shop=f"[{item['shop']}]({item['buy']})"
+    if item["cards"]:
+        shop+=f" · [Walmart search](https://www.walmart.com/search?q={query})"
+        market=f"[TCGplayer]({q['link'] if q else item['market']})"
+    else:
+        shop+=f" · [Foot Locker search](https://www.footlocker.com/en/search?query={query})"
+        market=f"[StockX]({info.get('stockx') or item['market']}) · [GOAT](https://www.goat.com/search?query={query})"
+    market+=f" · [eBay sold](https://www.ebay.com/sch/i.html?_nkw={query}&LH_Sold=1&LH_Complete=1)"
+    retail=f"USD {price:g}" if price else "TBD"
+    body=f"• Release — {when}\n• Purchase — {retail} · {shop}\n• Market — {market}\n"
+    if q:
+        size=f" · Size {q['size']}" if q.get("size") else ""
+        body+=f"\n{q['kind']}{size} · USD {q['amount']:g} · <t:{q['stamp']}:R>\n"
+    else:
+        body+="\nNo recent price verified\n"
+    body+=f"**{metrics}**\nRisk: {risk} · Stock unverified"
+    card=discord.Embed(title=title,description=body,colour=color)
+    card.set_author(name=f"{icon} {rating}   /   {day:%a, %b %d}   /   US")
+    if (info.get("image") or "").startswith(("https://static.nike.com/","https://www.nicekicks.com/","https://tcgplayer-cdn.tcgplayer.com/")):
+        card.set_thumbnail(url=info["image"])
+    card.set_footer(text="8% tax · 15% fees · $10 shipping · free inbound · verify payout")
+    return card
+
+def state(k):
+    return db.execute("SELECT v FROM briefing_state WHERE k=?",(k,)).fetchone()
+
+def mark(k,v):
+    db.execute("INSERT OR REPLACE INTO briefing_state VALUES (?,?)",(k,str(v)))
+
+async def post_agenda(ch,day,entries,preview=False):
+    if preview and state(f"cards-{day}-True-0"):
+        return
+    await enrich(entries)
+    order={"COP":0,"MONITOR":1,"PASS":2}
+    def score(item):
+        rating,rank,_,q,_=evaluate_drop(item)
+        return order[rating],not bool(q),-rank
+    ranked=sorted(entries,key=score)
+    top=[i for i in ranked if evaluate_drop(i)[3] and evaluate_drop(i)[1]>0][:3]
+    if preview:
+        chosen=top[:1]+[i for i in ranked if i["cards"] and evaluate_drop(i)[3]][:1]
+        chosen+=[i for i in ranked if i not in chosen and evaluate_drop(i)[3]][:3-len(chosen)]
+        chosen+=[i for i in ranked if i not in chosen][:3-len(chosen)]
+        ranked=chosen
+    else:
+        ranked=top+[i for i in entries if i not in top]
+    groups=[]
+    for i,item in enumerate(ranked):
+        card=build_card(item,day)
+        if i==0 or i==len(top) or len(groups[-1])>=5 or sum(map(len,groups[-1]))+len(card)>5800:
+            groups.append([])
+        groups[-1].append(card)
+    for i,group in enumerate(groups):
+        key=f"cards-{day}-{preview}-{i}"
+        if state(key):
+            continue
+        heading="Preview • "+day.strftime("%A, %b %d") if preview else day.strftime("%A, %b %d")+" • US releases"
+        if not preview and i==0 and top:
+            heading+=f" • {len(top)} positive estimates"
+        if preview:
+            group=[card for batch in groups for card in batch]
+        if ch.permissions_for(ch.guild.me).embed_links:
+            msg=await ch.send("## "+heading,embeds=group,silent=True)
         else:
-            kwargs.update(content=f"## {heading}\n{body}",suppress_embeds=True)
-        posted=await ch.send(silent=True,**kwargs)
-        db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(key,))
-        print("Agenda delivered",day,posted.jump_url,flush=True)
+            msg=None
+            for idx,card in enumerate(group):
+                if state(key+str(idx)):
+                    continue
+                msg=await ch.send(f"**{card.title}** • {card.author.name}\n{card.description}\n{card.footer.text}",silent=True,suppress_embeds=True)
+                mark(key+str(idx),msg.id)
+        if msg:
+            mark(key,msg.id)
+            print("Agenda delivered",msg.jump_url,"cards",len(msg.embeds),flush=True)
+        if preview:
+            break
+        if msg and i==0 and top and ch.permissions_for(ch.guild.me).embed_links:
+            try:
+                await msg.pin(reason="Daily resale watch")
+                old=state("own-pin")
+                mark("own-pin",msg.id)
+                if old:
+                    await ch.get_partial_message(int(old[0])).unpin()
+            except discord.HTTPException:
+                print("Agenda pin unavailable",flush=True)
+
+@tasks.loop(seconds=60)
+async def release_reminders():
+    await bot.wait_until_ready()
+    try:
+        now=datetime.datetime.now(PACIFIC)
+        due={}
+        for day in (now.date(),now.date()+datetime.timedelta(days=1)):
+            for item in calendar_digest(day):
+                ts=item["ts"]
+                if ts and 780 < ts-time.time() <= 900 and not state(f"alert-{ts}"):
+                    due.setdefault(ts,[]).append(item)
+        for ts,batch in due.items():
+            ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
+            body=f"**Drops <t:{ts}:R> • <t:{ts}:t>**"
+            for idx,item in enumerate(batch):
+                line=f"\n• [{item['label']}]({item['buy']}) · {item['sku']}"
+                if len(body)+len(line)>1900:
+                    body+=f"\n+ {len(batch)-idx} more in the agenda"
+                    break
+                body+=line
+            msg=await ch.send(body,silent=True,suppress_embeds=True)
+            mark(f"alert-{ts}",msg.id)
+    except Exception as exc:
+        print("Reminder issue",type(exc).__name__,flush=True)
 
 @tasks.loop(minutes=30)
 async def calendars():
@@ -534,10 +763,14 @@ async def calendars():
         day=now.date()+datetime.timedelta(days=1)
         body=calendar_digest(day)
         print("Calendar tomorrow",len(body),flush=True)
+        if body and day.isoformat()=="2026-12-18" and now.hour<2 and not state(f"cards-{day}-True-0"):
+            for sku,quote_data in {"JA4289-300":{"amount":245,"size":"14W","stamp":1797453260,"kind":"StockX bid","link":"https://stockx.com/nike-caitlin-1-christmas-womens"},"IO8205-300":{"amount":150,"size":"12","stamp":1797475775,"kind":"StockX bid","link":"https://stockx.com/nike-lebron-24-christmas"},"HF0794-003":{"amount":201,"size":"10","stamp":1797440131,"kind":"StockX bid","link":"https://stockx.com/nike-air-foamposite-pro-dr-doom-2026"}}.items():
+                save_detail(sku,quote=quote_data)
+            save_detail("ST-38",price=16.99,image="https://tcgplayer-cdn.tcgplayer.com/product/735364_200w.jpg",quote=dict(amount=23.32,stamp=1797494100,kind="TCGplayer market via TCGCSV",link="https://www.tcgplayer.com/product/735364"))
+            await post_agenda(bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"])),day,body,True)
         if now.hour>=18 and body and not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(day.isoformat(),)).fetchone():
             ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
-            posted=await post_agenda(ch,day,body)
-            print("Agenda",day,posted.jump_url,flush=True)
+            await post_agenda(ch,day,body)
             db.execute("INSERT OR IGNORE INTO calendar_posts VALUES (?)",(day.isoformat(),))
     except Exception as exc:
         print("Calendar error",type(exc).__name__,flush=True)

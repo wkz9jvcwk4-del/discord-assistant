@@ -200,10 +200,32 @@ from urllib.parse import quote_plus
 FEED = "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1"
 db.execute("CREATE TABLE IF NOT EXISTS channel_sent(id TEXT PRIMARY KEY, sent INTEGER)")
 
+def category(title):
+    import unicodedata
+    name = re.sub(r"[^a-z0-9]+", " ", unicodedata.normalize("NFKD", title.casefold()).encode("ascii","ignore").decode())
+    def has(pattern):
+        return re.search(r"\b(?:" + pattern + r")\b", name)
+    if has(r"nee ?dohs?"):
+        return "NeeDoh"
+    if has(r"shoes?|sneakers?|loafers?|boots?|cleats?|clogs?|sandals?|slippers?|footwear|air jordan \d+|nike (?:dunk|air max|air force 1|pegasus)|adidas (?:samba|gazelle|ultraboost)|new balance \d{3,4}|yeezy \d+"):
+        if not has(r"racks?|organizers?|storage|trees?|cleaners?|cleaning|laces?|insoles?|socks?|bags?|covers?|shoe boxes|shoe box|dryer|polish|lego|hoodie|shirt|keychain|charm[s]?|snowshoes?|boot camp"):
+            return "Shoes"
+    if has(r"binders?|sleeves?|play ?mats?|deck box(?:es)?|top ?loaders?|storage|protectors?|plush|figures?|video game|nintendo switch|gift cards?"):
+        return None
+    if has(r"tcg|trading card game|collectible card game|ccg") or (
+        has(r"pokemon|magic (?:the )?gathering|mtg|yu ?gi ?oh|lorcana|one piece|digimon|dragon ball|flesh and blood|star wars unlimited|gundam|riftbound|weiss schwarz|cardfight vanguard")
+        and has(r"cards?|boosters?|etb|elite trainer box|decks?|tins?|blister|packs?|collection box|premium collection|prerelease|secret lair")
+    ):
+        return "TCG"
+
+
 def leads(xml, now):
     results = {}
     for item in ET.fromstring(xml).findall("./channel/item"):
         title = " ".join(item.findtext("title","").split())
+        kind = category(title.split("$", 1)[0])
+        if not kind:
+            continue
         url = item.findtext("link","").split("?")[0]
         link = re.fullmatch(r"https://slickdeals\.net/f/(\d+)[\w%-]*", url)
         price = re.search(r"\$([\d,]+(?:\.\d{1,2})?)", title)
@@ -224,7 +246,7 @@ def leads(xml, now):
         query = title[:price.start()].strip()[:70]
         sold = "https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw="+quote_plus(query)
         target = math.ceil((cost*1.08+10+20)/0.85)
-        line = (f"**{discord.utils.escape_markdown(title[:140])}**\n"
+        line = (f"**{kind} • {discord.utils.escape_markdown(title[:140])}**\n"
                 f"Sell for ~${target:,} to net $20 · [Deal]({url}) · [Sold comps]({sold})")
         results[ident] = (age, line)
     return sorted(results.items(),key=lambda pair: pair[1][0])

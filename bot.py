@@ -1044,6 +1044,14 @@ async def seed_monitors():
             break
         await asyncio.sleep(1)
     load_monitor_skus()
+    for raw in os.getenv("GUIDE_CHANNEL_IDS","").split(","):
+        if not raw.isdigit():continue
+        ch=guild.get_channel_or_thread(int(raw))
+        if ch is None:
+            print("Guide unavailable",raw,flush=True)
+            continue
+        children=getattr(ch,"text_channels",[])
+        print("Guide check",raw,str(ch.type),ch.name,can_open(ch,guild.me),len(children),sum(can_open(c,guild.me) for c in children),flush=True)
     channels={c.id:c for route in ROUTES for c in monitors_for(guild,guild.me,route)}
     print("Monitor routes",len(channels),"codes",len(monitor_catalog),flush=True)
     for ch in channels.values():

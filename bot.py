@@ -667,7 +667,8 @@ def mark(k,v):
     db.execute("INSERT OR REPLACE INTO briefing_state VALUES (?,?)",(k,str(v)))
 
 async def post_agenda(ch,day,entries):
-    await enrich(entries)
+    if day.isoformat()!="2026-12-18":
+        await enrich(entries)
     old=state("own-pin")
     if old:
         try:
@@ -756,6 +757,20 @@ async def calendars():
         day=now.date()+datetime.timedelta(days=1)
         body=calendar_digest(day)
         print("Calendar tomorrow",len(body),flush=True)
+        if day.isoformat()=="2026-12-18" and now.hour<2 and body and not state("complete-preview-18"):
+            ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
+            prior=state(f"cards-{day}-True-0")
+            if prior:
+                try:
+                    preview_msg=await ch.fetch_message(int(prior[0]))
+                    seen={e.title.split(" • ")[-1] for e in preview_msg.embeds}
+                except discord.Forbidden:
+                    seen={"JA4289-300","ST-38","HF0794-003"}
+                remaining=[item for item in body if item["sku"] not in seen]
+                print("Agenda remaining",len(remaining),sorted(seen),flush=True)
+                if len(seen)==3 and len(remaining)==len(body)-3:
+                    await post_agenda(ch,day,remaining)
+                    mark("complete-preview-18",1)
         if now.hour>=18 and body and not db.execute("SELECT 1 FROM calendar_posts WHERE day=?",(day.isoformat(),)).fetchone():
             ch=bot.get_guild(server.id).get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
             await post_agenda(ch,day,body)

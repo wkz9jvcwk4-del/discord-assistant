@@ -198,7 +198,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote_plus
 
 FEED = "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1"
-db.execute("CREATE TABLE IF NOT EXISTS watch_sent(id TEXT PRIMARY KEY, sent INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS channel_sent(id TEXT PRIMARY KEY, sent INTEGER)")
 
 def leads(xml, now):
     results = {}
@@ -219,7 +219,7 @@ def leads(xml, now):
         if not 0 <= age < 21600 or not 0 < cost <= 100000:
             continue
         ident = link[1]
-        if db.execute("SELECT 1 FROM watch_sent WHERE id=?", (ident,)).fetchone():
+        if db.execute("SELECT 1 FROM channel_sent WHERE id=?", (ident,)).fetchone():
             continue
         query = title[:price.start()].strip()[:70]
         sold = "https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw="+quote_plus(query)
@@ -231,30 +231,37 @@ def leads(xml, now):
 
 async def send_digest():
     now = int(time.time())
-    last = db.execute("SELECT MAX(sent) FROM watch_sent").fetchone()[0]
-    if last and now-last < 21600:
+    guild = bot.get_guild(server.id)
+    ch = guild.get_channel_or_thread(int(os.environ["DEAL_CHANNEL_ID"]))
+    if not isinstance(ch,(discord.TextChannel,discord.Thread)):
+        print("Delivery channel unavailable", flush=True)
+        return
+    perms = ch.permissions_for(guild.me)
+    if not perms.view_channel or not (perms.send_messages_in_threads if isinstance(ch,discord.Thread) else perms.send_messages):
+        print("Delivery permissions",perms.view_channel,perms.send_messages,flush=True)
         return
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
         async with session.get(FEED) as response:
             response.raise_for_status()
             items = leads(await response.read(), now)
     print("US watch candidates",len(items),flush=True)
-    body = ("**US resale leads • Slickdeals**\nProfit unverified. Check stock and matching sold prices. "
-            "Targets assume 8% purchase tax, free inbound shipping, $10 outbound and 15% selling fees.")
-    selected = []
+    header = ("**US resale leads • Slickdeals**\nProfit unverified. Check stock and recent sold prices. "
+              "Targets assume 8% purchase tax, free inbound shipping, $10 outbound and 15% selling fees.")
+    body, selected = header, []
+    async def publish():
+        msg = await ch.send(body, suppress_embeds=True, silent=True, allowed_mentions=discord.AllowedMentions.none())
+        db.executemany("INSERT OR REPLACE INTO channel_sent VALUES (?,?)",selected)
+        print("Delivery confirmed",len(selected),msg.jump_url,flush=True)
     for ident, (_,line) in items:
-        if len(body)+len(line)>1950:
-            continue
-        body += "\n\n"+line
-        selected.append((ident,now))
-        if len(selected)==3:
-            break
+        if selected and len(body)+len(line)+2 > 1990:
+            await publish()
+            body, selected = header, []
+        if len(header)+len(line)+2 <= 1990:
+            body += "\n\n"+line
+            selected.append((ident,now))
     if selected:
-        user = bot.get_user(owner) or await bot.fetch_user(owner)
-        await user.send(body, suppress_embeds=True)
-        db.executemany("INSERT OR REPLACE INTO watch_sent VALUES (?,?)",selected)
-        db.execute("DELETE FROM watch_sent WHERE sent<?",(now-2592000,))
-        print("US watch DM delivered",len(selected),flush=True)
+        await publish()
+    db.execute("DELETE FROM channel_sent WHERE sent<?",(now-2592000,))
 
 @tasks.loop(minutes=30)
 async def watch():

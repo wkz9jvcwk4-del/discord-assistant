@@ -280,7 +280,7 @@ async def admin_preview():
     if not matches:
         matches = [c for c in channels if key(c)=="adminchat"]
     if len(matches)!=1:
-        print("Preview candidates",[(c.id,c.name) for c in channels if "admin" in key(c) or "staff" in key(c)],flush=True)
+        print("Preview candidates",[(c.id,c.name,c.category.name if c.category else "") for c in [*channels,*guild.threads] if any(k in key(c)+ (key(c.category) if c.category else "") for k in ("chat","admin","staff","mod","team","management","leadership","owner"))],flush=True)
         return
     ch = matches[0]
     db.execute("CREATE TABLE IF NOT EXISTS one_time_posts (id TEXT PRIMARY KEY)")

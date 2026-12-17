@@ -328,17 +328,6 @@ async def send_digest():
     if not perms.view_channel or not (perms.send_messages_in_threads if isinstance(ch,discord.Thread) else perms.send_messages):
         print("Delivery permissions",perms.view_channel,perms.send_messages,flush=True)
         return
-    if now < datetime.datetime.fromisoformat("2026-12-17T08:00:00+00:00").timestamp():
-        db.execute("CREATE TABLE IF NOT EXISTS one_time_posts (id TEXT PRIMARY KEY)")
-        if db.execute("INSERT OR IGNORE INTO one_time_posts VALUES ('samba-example-1')").rowcount:
-            msg = await ch.send(
-                "**SAMPLE • US shoes | adidas Samba OG White (B75806)**\n"
-                "[Shop directly at adidas](https://www.adidas.com/us/samba-og-shoes/B75806.html) · [Check eBay sold pairs](https://www.ebay.com/sch/i.html?_nkw=adidas+samba+og+B75806&LH_Complete=1&LH_Sold=1)\n\n"
-                "**Listed price $100** · **Example resale target $163**\n"
-                "At $163, estimated profit is **$20.55** after $8 purchase tax, $10 shipping and $24.45 selling fees. Assumes free inbound shipping.\n"
-                "This is a sample calculation. Check your size for availability and compare recent sales before buying.",
-                silent=True,suppress_embeds=True,allowed_mentions=discord.AllowedMentions.none())
-            print("Preview sent",msg.jump_url,flush=True)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
         async with session.get(FEED) as response:
             response.raise_for_status()

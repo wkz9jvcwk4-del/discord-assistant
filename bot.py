@@ -14,6 +14,7 @@ class Assistant(discord.Client):
         await tree.sync(guild=server)
         deliver.start()
         watch.start()
+        self.preview_task = asyncio.create_task(admin_preview())
 
 bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = ac.CommandTree(bot)
@@ -263,6 +264,37 @@ async def watch():
         await send_digest()
     except Exception as exc:
         print("US watch error",type(exc).__name__,getattr(exc,"status",None),flush=True)
+
+import asyncio
+import unicodedata
+
+async def admin_preview():
+    await bot.wait_until_ready()
+    if time.time() > datetime.datetime.fromisoformat("2026-12-17T07:40:00+00:00").timestamp():
+        return
+    guild = bot.get_guild(server.id)
+    def key(c):
+        return re.sub("[^a-z]", "", unicodedata.normalize("NFKC",c.name).lower())
+    channels = guild.text_channels
+    matches = [c for c in channels if key(c)=="administrationchat"]
+    if not matches:
+        matches = [c for c in channels if key(c)=="adminchat"]
+    if len(matches)!=1:
+        print("Preview candidates",[(c.id,c.name) for c in channels if "admin" in key(c) or "staff" in key(c)],flush=True)
+        return
+    ch = matches[0]
+    db.execute("CREATE TABLE IF NOT EXISTS one_time_posts (id TEXT PRIMARY KEY)")
+    if not db.execute("INSERT OR IGNORE INTO one_time_posts VALUES ('admin-sample-1')").rowcount:
+        return
+    msg = await ch.send(
+        "**SAMPLE • US resale alert**\n"
+        "**Nintendo Switch 2 game — The Legend of Zelda: Ocarina of Time**\n"
+        "Example buy price **$60** · Target sale **$112** · Estimated profit **$20.40**\n"
+        "Assumes $4.80 purchase tax, free inbound shipping, $10 outbound shipping and a 15% selling fee.\n"
+        "The target is a calculation. Check matching sold listings and current stock before buying.\n"
+        "[Slickdeals listing](https://slickdeals.net/f/20545902-nintendo-the-legend-of-zelda-ocarina-of-time-switch-2-59-97-free-shipping-w-walmart-or-on-35) · [eBay sold listings](https://www.ebay.com/sch/i.html?_nkw=ocarina+of+time+switch+2&LH_Complete=1&LH_Sold=1)",
+        suppress_embeds=True, silent=True)
+    print("Preview sent",ch.name,msg.jump_url,flush=True)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):

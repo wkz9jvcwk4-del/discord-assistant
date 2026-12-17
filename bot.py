@@ -262,6 +262,18 @@ async def send_digest():
     if not perms.view_channel or not (perms.send_messages_in_threads if isinstance(ch,discord.Thread) else perms.send_messages):
         print("Delivery permissions",perms.view_channel,perms.send_messages,flush=True)
         return
+    if now < datetime.datetime.fromisoformat("2026-12-17T07:50:00+00:00").timestamp():
+        db.execute("CREATE TABLE IF NOT EXISTS one_time_posts (id TEXT PRIMARY KEY)")
+        if db.execute("INSERT OR IGNORE INTO one_time_posts VALUES ('three-category-example-1')").rowcount:
+            msg = await ch.send(
+                "**SAMPLE • US resale alerts**\n"
+                "Illustrative prices only. Stock and resale demand haven’t been verified.\n\n"
+                "👟 **Nike Dunk Low**\nBuy at $60 → sell at $112 to net $20.40 · [Sold pairs](https://www.ebay.com/sch/i.html?_nkw=nike+dunk+low&LH_Complete=1&LH_Sold=1)\n\n"
+                "🃏 **Pokémon TCG • Evolving Skies booster pack**\nBuy at $20 → sell at $61 to net $20.25 · [Sold packs](https://www.ebay.com/sch/i.html?_nkw=pokemon+evolving+skies+sealed+booster+pack&LH_Complete=1&LH_Sold=1)\n\n"
+                "🧊 **NeeDoh Nice Cube • 3-pack**\nBuy at $15 → sell at $55 to net $20.55 · [Sold sets](https://www.ebay.com/sch/i.html?_nkw=needoh+nice+cube+3+pack&LH_Complete=1&LH_Sold=1)\n\n"
+                "Targets assume 8% purchase tax, free inbound shipping, $10 outbound shipping and 15% selling fees. Compare matching sizes, quantities and condition before buying.",
+                silent=True,suppress_embeds=True,allowed_mentions=discord.AllowedMentions.none())
+            print("Preview sent",msg.jump_url,flush=True)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
         async with session.get(FEED) as response:
             response.raise_for_status()

@@ -13,6 +13,7 @@ class Assistant(discord.Client):
     async def on_ready(self):
         guild=self.get_guild(server.id)
         if guild and guild.me:
+            ticket_inventory(guild)
             print("Mention handler ready",self.user.id==guild.me.id,"display",guild.me.display_name,flush=True)
 
     async def setup_hook(self):
@@ -1788,6 +1789,87 @@ async def studio_tick():
     except Exception:
         logging.exception("Studio failed")
 
+
+TICKET_CATEGORIES=(1481516200939884715,1481514297812189204,1450693440030380115,
+                   1583005194747117568,1493376327493881866)
+
+def ticket_inventory(g):
+    groups=[]
+    for cid in TICKET_CATEGORIES:
+        cat=g.get_channel(cid)
+        if isinstance(cat,discord.CategoryChannel):
+            rows=[c for c in cat.text_channels if c.permissions_for(g.me).view_channel]
+            groups.append((cat,rows))
+            print("Atlas ticket scan",cid,"visible",len(rows),"ticket prefix",sum(c.name.startswith("ticket-") for c in rows),"closed prefix",sum(c.name.startswith("closed-") for c in rows),flush=True)
+        else:
+            print("Atlas ticket scan",cid,"missing or wrong type",flush=True)
+    return groups
+
+def ticket_admin(i):
+    return i.guild_id==server.id and i.user.id==owner and i.user.guild_permissions.administrator
+
+def ticket_ok(c,here):
+    return (isinstance(c,discord.TextChannel) and c.guild.id==server.id
+            and c.category_id in TICKET_CATEGORIES and c.id!=here and not c.is_news()
+            and not c.permissions_for(c.guild.default_role).view_channel
+            and c.permissions_for(c.guild.me).manage_channels and c.permissions_for(c.guild.me).view_channel
+            and not re.search(r"closed|archiv|panel|transcript|welcome|rules|logs|create-ticket|open-ticket|staff|announcement",c.name,re.I))
+
+class TicketConfirm(discord.ui.Modal,title="Permanently delete selected channels"):
+    answer=discord.ui.TextInput(label="Type the exact confirmation shown",max_length=30)
+    def __init__(self,rows):
+        super().__init__(timeout=120)
+        self.rows=rows
+        self.answer.placeholder=f"DELETE {len(rows)}"
+    async def on_submit(self,i):
+        if not ticket_admin(i) or self.answer.value!=f"DELETE {len(self.rows)}":
+            return await i.response.send_message("Cancelled.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        done=0
+        for cid,cat,name,last in self.rows:
+            try:
+                ch=await i.guild.fetch_channel(cid)
+                if not ticket_ok(ch,i.channel_id) or (ch.category_id,ch.name,ch.last_message_id)!=(cat,name,last):
+                    continue
+                await ch.delete(reason=f"Atlas ticket cleanup explicitly confirmed by {i.user.id}")
+                done+=1
+            except discord.HTTPException:
+                continue
+        await i.followup.send(f"Deleted {done}. Changed, inaccessible or failed {len(self.rows)-done}.",ephemeral=True)
+
+class TicketPick(discord.ui.View):
+    def __init__(self,channels):
+        super().__init__(timeout=180)
+        self.rows={str(c.id):(c.id,c.category_id,c.name,c.last_message_id) for c in channels}
+        select=discord.ui.Select(placeholder="Select verified open tickets only",max_values=len(channels),
+            options=[discord.SelectOption(label=c.name,value=str(c.id),description=str(c.id)) for c in channels])
+        async def preview(i):
+            if not ticket_admin(i): return await i.response.send_message("Owner admin only.",ephemeral=True)
+            rows=[self.rows[k] for k in select.values]
+            view=discord.ui.View(timeout=120)
+            button=discord.ui.Button(label="Review permanent deletion",style=discord.ButtonStyle.danger)
+            async def confirm(j):
+                if ticket_admin(j): await j.response.send_modal(TicketConfirm(rows))
+            button.callback=confirm
+            view.add_item(button)
+            await i.response.send_message(f"**{len(rows)} channels** • permanent deletion, no transcripts. This bypasses ticket bot records.\n"+" ".join(f"<#{r[0]}>" for r in rows),view=view,ephemeral=True)
+        select.callback=preview
+        self.add_item(select)
+
+@command("Private ticket inventory and manual cleanup for five categories")
+@ac.default_permissions(administrator=True)
+async def tickets(i):
+    if not ticket_admin(i):
+        return await i.response.send_message("Owner admin only.",ephemeral=True)
+    groups=ticket_inventory(i.guild)
+    await i.response.send_message("**Ticket review** • Visible text channels only. Verify open status manually. 🔒 means excluded from selection.\n"+"\n".join(f"{cat.name} — {len(rows)}" for cat,rows in groups)+f"\nMissing categories {5-len(groups)}",ephemeral=True)
+    for cat,rows in groups:
+        for n in range(0,len(rows),25):
+            page=rows[n:n+25]
+            eligible=[c for c in page if ticket_ok(c,i.channel_id)]
+            opts={"view":TicketPick(eligible)} if eligible else {}
+            await i.followup.send(f"**{cat.name}**\n"+" ".join(("" if c in eligible else "🔒")+c.mention for c in page),ephemeral=True,**opts)
+
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
         raise SystemExit("Set DISCORD_TOKEN in Railway Variables and redeploy.")
@@ -1798,7 +1880,7 @@ if __name__ == "__main__":
         intents.message_content = False
         bot = Assistant(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         tree = ac.CommandTree(bot)
-        for name in [*usage,"drops","ask"]:
+        for name in [*usage,"drops","ask","tickets"]:
             tree.add_command(globals()[name], guild=server)
         tree.error(failed)
         bot.run(os.environ["DISCORD_TOKEN"])

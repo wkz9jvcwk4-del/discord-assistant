@@ -1847,15 +1847,37 @@ class TicketConfirm(discord.ui.Modal,title="Permanently delete selected channels
                 continue
         await i.followup.send(f"Deleted {done}. Changed, inaccessible or failed {len(self.rows)-done}.",ephemeral=True)
 
-class TicketPick(discord.ui.View):
-    def __init__(self,channels):
+class TicketNumbers(discord.ui.Modal,title="Choose tickets on this page"):
+    numbers=discord.ui.TextInput(label="Row numbers separated by commas",placeholder="1, 3, 5",max_length=120)
+    def __init__(self,page):
         super().__init__(timeout=180)
+        self.page=page
+    async def on_submit(self,i):
+        try:
+            nums=list(dict.fromkeys(int(x.strip()) for x in self.numbers.value.split(",")))
+            rows=[self.page.by_number[n] for n in nums]
+        except (ValueError,KeyError):
+            return await i.response.send_message("Use only unlocked numbers on this page, separated by commas.",ephemeral=True)
+        await self.page.preview(i,rows)
+
+class TicketPick(discord.ui.View):
+    def __init__(self,channels,page):
+        super().__init__(timeout=600)
         self.rows={str(c.id):(c.id,c.category_id,c.name,c.last_message_id) for c in channels}
         select=discord.ui.Select(placeholder="Select verified open tickets only",max_values=len(channels),
             options=[discord.SelectOption(label=c.name,value=str(c.id),description=str(c.id)) for c in channels])
+        self.by_number={n:self.rows[str(c.id)] for n,c in enumerate(page,1) if str(c.id) in self.rows}
         async def preview(i):
+            await self.preview(i,[self.rows[k] for k in select.values])
+        select.callback=preview
+        self.add_item(select)
+
+    @discord.ui.button(label="Choose by number",style=discord.ButtonStyle.primary,row=1)
+    async def manual(self,i,button):
+        if ticket_admin(i): await i.response.send_modal(TicketNumbers(self))
+
+    async def preview(self,i,rows):
             if not ticket_admin(i): return await i.response.send_message("Owner admin only.",ephemeral=True)
-            rows=[self.rows[k] for k in select.values]
             view=discord.ui.View(timeout=120)
             button=discord.ui.Button(label="Review permanent deletion",style=discord.ButtonStyle.danger)
             async def confirm(j):
@@ -1863,8 +1885,6 @@ class TicketPick(discord.ui.View):
             button.callback=confirm
             view.add_item(button)
             await i.response.send_message(f"**{len(rows)} channels** • permanent deletion, no transcripts. This bypasses ticket bot records.\n"+" ".join(f"<#{r[0]}>" for r in rows),view=view,ephemeral=True)
-        select.callback=preview
-        self.add_item(select)
 
 @command("Private ticket inventory and manual cleanup for five categories")
 @ac.default_permissions(administrator=True)
@@ -1878,8 +1898,8 @@ async def tickets(i):
         for n in range(0,len(rows),25):
             page=rows[n:n+25]
             eligible=[c for c in page if ticket_ok(c,i.channel_id)]
-            opts={"view":TicketPick(eligible)} if eligible else {}
-            await i.followup.send(f"**{cat.name}**\n"+" ".join(("" if c in eligible else "🔒")+c.mention for c in page),ephemeral=True,**opts)
+            opts={"view":TicketPick(eligible,page)} if eligible else {}
+            await i.followup.send(f"**{cat.name}**\n"+f"Page {n//25+1} • Tap Choose by number below.\n"+"\n".join(f"{j}. "+("" if c in eligible else "🔒")+c.mention for j,c in enumerate(page,1)),ephemeral=True,**opts)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):

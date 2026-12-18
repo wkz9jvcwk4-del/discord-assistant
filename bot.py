@@ -18,6 +18,7 @@ class Assistant(discord.Client):
 
     async def setup_hook(self):
         synced=await tree.sync(guild=server)
+        print("Ticket command synced",any(c.name=="tickets" for c in synced),flush=True)
         print("Ask registered",any(cmd.name=="ask" for cmd in synced),flush=True)
         self.add_view(Studio())
         studio_tick.start()
@@ -65,6 +66,7 @@ async def failed(i, error):
     if isinstance(error, ac.CommandOnCooldown):
         return await send(f"Try again in {error.retry_after:.0f} seconds.", ephemeral=True)
     if isinstance(error, ac.CheckFailure):
+        if getattr(i.command,"name","")=="tickets": print("Ticket owner check failed",flush=True)
         return await send("Only the configured owner can do that.", ephemeral=True)
     logging.error("Command failure %s",type(getattr(error,"original",error)).__name__)
     await send("Command failed. Check permissions, role hierarchy.", ephemeral=True)
@@ -196,6 +198,14 @@ async def on_message(message):
     parts = message.content.split(maxsplit=1)
     name = parts[0][1:].lower()
     ctx = MessageContext(message)
+    if name=="tickets":
+        if ctx.user.id!=owner or not ctx.user.guild_permissions.administrator:
+            return await ctx.send_message("Ticket review requires the configured owner with Administrator permission.")
+        view=discord.ui.View(timeout=180)
+        button=discord.ui.Button(label="Open private ticket review",style=discord.ButtonStyle.primary)
+        button.callback=tickets.callback
+        view.add_item(button)
+        return await message.channel.send("Owner controls • expires in 3 minutes",view=view,delete_after=180)
     if name=="drops":
         if message.channel.id==int(os.environ["DEAL_CHANNEL_ID"]) and time.monotonic()-getattr(bot,"last_menu",-100)>30:
             bot.last_menu=time.monotonic()
@@ -1800,7 +1810,7 @@ def ticket_inventory(g):
         if isinstance(cat,discord.CategoryChannel):
             rows=[c for c in cat.text_channels if c.permissions_for(g.me).view_channel]
             groups.append((cat,rows))
-            print("Atlas ticket scan",cid,"visible",len(rows),"ticket prefix",sum(c.name.startswith("ticket-") for c in rows),"closed prefix",sum(c.name.startswith("closed-") for c in rows),flush=True)
+            print("Atlas ticket scan",cid,"visible",len(rows),"selectable",sum(ticket_ok(c,None) for c in rows),"manage",sum(c.permissions_for(g.me).manage_channels for c in rows),"ticket prefix",sum(c.name.startswith("ticket-") for c in rows),"closed prefix",sum(c.name.startswith("closed-") for c in rows),flush=True)
         else:
             print("Atlas ticket scan",cid,"missing or wrong type",flush=True)
     return groups
@@ -1861,8 +1871,9 @@ class TicketPick(discord.ui.View):
 async def tickets(i):
     if not ticket_admin(i):
         return await i.response.send_message("Owner admin only.",ephemeral=True)
+    await i.response.defer(ephemeral=True,thinking=True)
     groups=ticket_inventory(i.guild)
-    await i.response.send_message("**Ticket review** • Visible text channels only. Verify open status manually. 🔒 means excluded from selection.\n"+"\n".join(f"{cat.name} — {len(rows)}" for cat,rows in groups)+f"\nMissing categories {5-len(groups)}",ephemeral=True)
+    await i.followup.send("**Ticket review** • Visible text channels only. Verify open status manually. 🔒 means excluded from selection.\n"+"\n".join(f"{cat.name} — {len(rows)}" for cat,rows in groups)+f"\nMissing categories {5-len(groups)}",ephemeral=True)
     for cat,rows in groups:
         for n in range(0,len(rows),25):
             page=rows[n:n+25]

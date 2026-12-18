@@ -1848,11 +1848,13 @@ class TicketConfirm(discord.ui.Modal,title="Permanently delete selected channels
         await i.followup.send(f"Deleted {done}. Changed, inaccessible or failed {len(self.rows)-done}.",ephemeral=True)
 
 class TicketNumbers(discord.ui.Modal,title="Choose tickets on this page"):
-    numbers=discord.ui.TextInput(label="Row numbers separated by commas",placeholder="1, 3, 5",max_length=120)
+    numbers=discord.ui.TextInput(label="Row numbers or ALL for this page",placeholder="1, 3, 5 or all",max_length=120)
     def __init__(self,page):
         super().__init__(timeout=180)
         self.page=page
     async def on_submit(self,i):
+        if self.numbers.value.strip().casefold()=="all":
+            return await self.page.preview(i,list(self.page.by_number.values()))
         try:
             nums=list(dict.fromkeys(int(x.strip()) for x in self.numbers.value.split(",")))
             rows=[self.page.by_number[n] for n in nums]
@@ -1875,6 +1877,10 @@ class TicketPick(discord.ui.View):
     @discord.ui.button(label="Choose by number",style=discord.ButtonStyle.primary,row=1)
     async def manual(self,i,button):
         if ticket_admin(i): await i.response.send_modal(TicketNumbers(self))
+
+    @discord.ui.button(label="All on this page",style=discord.ButtonStyle.secondary,row=1)
+    async def all_on_page(self,i,button):
+        await self.preview(i,list(self.by_number.values()))
 
     async def preview(self,i,rows):
             if not ticket_admin(i): return await i.response.send_message("Owner admin only.",ephemeral=True)
@@ -1899,7 +1905,7 @@ async def tickets(i):
             page=rows[n:n+25]
             eligible=[c for c in page if ticket_ok(c,i.channel_id)]
             opts={"view":TicketPick(eligible,page)} if eligible else {}
-            await i.followup.send(f"**{cat.name}**\n"+f"Page {n//25+1} • Tap Choose by number below.\n"+"\n".join(f"{j}. "+("" if c in eligible else "🔒")+c.mention for j,c in enumerate(page,1)),ephemeral=True,**opts)
+            await i.followup.send(f"**{cat.name}**\n"+f"Page {n//25+1} • All selects every unlocked channel here. Check for non-tickets.\n"+"\n".join(f"{j}. "+("" if c in eligible else "🔒")+c.mention for j,c in enumerate(page,1)),ephemeral=True,**opts)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
